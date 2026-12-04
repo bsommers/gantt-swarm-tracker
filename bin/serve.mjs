@@ -8,6 +8,8 @@ import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { resolveModel, estimateCost, cacheWriteMultFromEnv, PRICING_AS_OF, PRICING_NOTE } from '../lib/pricing.mjs';
+import { parseTranscriptUsage, summarize, readAgentMap, createCollector } from '../lib/claude-usage.mjs';
 
 const execFileAsync = promisify(execFile);
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -29,7 +31,13 @@ const MIME = {
   '.mjs': 'application/javascript; charset=utf-8', '.svg': 'image/svg+xml',
   '.zip': 'application/zip', '.apk': 'application/vnd.android.package-archive',
   '.gz': 'application/gzip', '.mp4': 'video/mp4', '.webm': 'video/webm',
+  '.wav': 'audio/wav', '.mp3': 'audio/mpeg', '.ogg': 'audio/ogg', '.oga': 'audio/ogg',
 };
+const SONG_EXT = new Set(['.wav', '.mp3', '.ogg', '.webm']);
+const MAX_SONG_UPLOAD = 50 * 1024 * 1024;
+const SONG_BIN = resolve(HERE, 'song.mjs');
+const slugify = v => String(v || '').toLowerCase().normalize('NFKD').replace(/[^\w\s-]/g, ' ').trim().replace(/[\s_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48) || 'project';
+const stamp = (d = new Date()) => d.toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
 
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 async function readText(p) { try { return await fsp.readFile(p, 'utf8'); } catch { return null; } }
@@ -289,77 +297,54 @@ export function createTrackerServer(options = {}) {
   }
 
   const BRAIN_DIR = resolve(options.brainDir || process.env.TRACKER_BRAIN_DIR || join(homedir(), '.gemini', 'antigravity-cli', 'brain'));
-  const MODEL_PRICING = {
-    pro: { in: 1.25, cache: 0.3125, out: 10.00 },
-    flash_lite: { in: 0.10, cache: 0.025, out: 0.40 },
-    flash: { in: 0.30, cache: 0.075, out: 2.50 },
-    opus: { in: 15.00, cache: 1.50, out: 75.00 },
-    sonnet: { in: 3.00, cache: 0.30, out: 15.00 },
-    haiku: { in: 0.80, cache: 0.08, out: 4.00 },
-    fable: { in: 3.00, cache: 0.30, out: 15.00 },
-    gpt_oss: { in: 0.15, cache: 0.0375, out: 0.60 },
-  };
-
-  function resolveTier(actualModel, fallbackModel) {
-    for (const raw of [actualModel, fallbackModel]) {
-      const m = str(raw).toLowerCase();
-      if (!m) continue;
-      if (/gpt[-_]?oss/i.test(m)) return 'gpt_oss';
-      if (/opus/i.test(m)) return 'opus';
-      if (/sonnet/i.test(m)) return 'sonnet';
-      if (/haiku/i.test(m)) return 'haiku';
-      if (/fable/i.test(m)) return 'fable';
-      if (/pro|neon/i.test(m)) return 'pro';
-      if (/flash[_-]?lite|lite/i.test(m)) return 'flash_lite';
-      if (/flash/i.test(m)) return 'flash';
-    }
-    return 'flash';
+  // ---- Pricing (lib/pricing.mjs) with optional .tracker/pricing.json override ----
+  const PRICING_FILE = join(TRK, 'pricing.json');
+  let pricingCache = { mtimeMs: -1, data: null };
+  async function loadPricingOverrides() {
+    let st; try { st = await fsp.stat(PRICING_FILE); } catch { pricingCache = { mtimeMs: -1, data: null }; return null; }
+    if (st.mtimeMs === pricingCache.mtimeMs) return pricingCache.data;
+    const raw = st.size <= 262144 ? await readJSON(PRICING_FILE) : null;
+    const data = raw && typeof raw === 'object' && !Array.isArray(raw) ? {
+      models: raw.models && typeof raw.models === 'object' ? raw.models : {},
+      cacheWriteMultiplier: raw.cacheWriteMultiplier ?? raw.cacheWriteMult,
+      asOf: isoOk(raw.asOf) || /^\d{4}-\d{2}-\d{2}$/.test(str(raw.asOf)) ? str(raw.asOf) : null,
+    } : null;
+    pricingCache = { mtimeMs: st.mtimeMs, data };
+    return data;
+  }
+  function pricingContext(ov) {
+    return {
+      overrides: ov,
+      cacheWriteMult: cacheWriteMultFromEnv(process.env, ov?.cacheWriteMultiplier),
+      asOf: ov?.asOf || PRICING_AS_OF,
+      overridden: !!(ov && Object.keys(ov.models || {}).length),
+    };
   }
 
   const transcriptCache = new Map();
-  function resolveTranscriptPath(item) {
+  function resolveTranscriptPath(item, agentMap) {
     if (item?.transcript && typeof item.transcript === 'string') {
       return resolve(ROOT, item.transcript);
     }
     const cid = str(item?.conversationId).trim();
-    if (!cid || !/^[a-zA-Z0-9._-]+$/.test(cid)) return null;
-    return join(BRAIN_DIR, cid, '.system_generated', 'logs', 'transcript.jsonl');
+    if (cid && /^[a-zA-Z0-9._-]+$/.test(cid)) return join(BRAIN_DIR, cid, '.system_generated', 'logs', 'transcript.jsonl');
+    if (agentMap && item?.id && agentMap.has(str(item.id))) return agentMap.get(str(item.id));
+    return null;
   }
 
+  // Parses both Claude Code (message.usage, deduped by message id) and flat Antigravity transcripts.
   async function parseTranscript(filePath) {
     if (!filePath) return null;
-    let st;
-    try { st = await fsp.stat(filePath); } catch { return null; }
-    if (!st.isFile()) return null;
-    const cached = transcriptCache.get(filePath);
-    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached.data;
-
-    const txt = await readText(filePath);
-    if (txt == null) return null;
-    let input = 0, cacheRead = 0, output = 0, turns = 0, contextCurrent = 0, contextPeak = 0, actualModel = '';
-    for (const line of txt.split('\n')) {
-      const l = line.trim();
-      if (!l) continue;
-      let e;
-      try { e = JSON.parse(l); } catch { continue; }
-      if (!e || typeof e !== 'object') continue;
-      if (typeof e.model === 'string' && e.model.trim()) actualModel = e.model.trim();
-      const hasTok = typeof e.input_tokens === 'number' || typeof e.cache_read_tokens === 'number' || typeof e.output_tokens === 'number';
-      if (!hasTok) continue;
-      const inTok = typeof e.input_tokens === 'number' && Number.isFinite(e.input_tokens) ? e.input_tokens : 0;
-      const cacheTok = typeof e.cache_read_tokens === 'number' && Number.isFinite(e.cache_read_tokens) ? e.cache_read_tokens : 0;
-      const outTok = typeof e.output_tokens === 'number' && Number.isFinite(e.output_tokens) ? e.output_tokens : 0;
-      input += inTok;
-      cacheRead += cacheTok;
-      output += outTok;
-      turns++;
-      const turnCtx = inTok + cacheTok;
-      contextCurrent = turnCtx;
-      if (turnCtx > contextPeak) contextPeak = turnCtx;
-    }
-    const data = { input, cacheRead, output, turns, contextCurrent, contextPeak, actualModel };
-    transcriptCache.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, data });
-    return data;
+    let parsed;
+    try { parsed = await parseTranscriptUsage(filePath, transcriptCache); } catch { return null; }
+    if (!parsed || !parsed.recs.length) return null;
+    const d = summarize('', parsed.recs);
+    return {
+      input: d.input, cacheWrite: d.cacheWrite, cacheWrite5m: d.cacheWrite5m || 0, cacheWrite1h: d.cacheWrite1h || 0,
+      cacheRead: d.cacheRead, output: d.output, turns: d.turns,
+      contextCurrent: d.contextUsed, contextPeak: d.contextPeak, actualModel: d.model,
+      firstT: d.firstT, lastT: d.lastT, recs: parsed.recs,
+    };
   }
 
   async function loadManualTokens() {
@@ -371,25 +356,98 @@ export function createTrackerServer(options = {}) {
       if (!c || typeof c !== 'object') continue;
       const id = str(c.agent || d.name.replace(/\.json$/, ''));
       if (!id) continue;
-      const input = Number(c.input) || 0;
-      const cacheRead = Number(c.cacheRead) || 0;
-      const output = Number(c.output) || 0;
+      const nn = v => (Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : 0);
+      const input = nn(c.input);
+      const cacheWrite = Math.min(input, nn(c.cacheWrite));
+      const cacheRead = nn(c.cacheRead);
+      const output = nn(c.output);
       const contextUsed = Number.isFinite(Number(c.contextUsed)) ? Number(c.contextUsed) : (input + cacheRead);
       out.set(id, {
         input,
+        cacheWrite,
+        cacheWrite5m: nn(c.cacheWrite5m),
+        cacheWrite1h: nn(c.cacheWrite1h),
         cacheRead,
         output,
         turns: Number(c.turns) > 0 ? Number(c.turns) : 1,
         contextCurrent: contextUsed,
         contextPeak: Number.isFinite(Number(c.contextPeak)) ? Math.max(contextUsed, Number(c.contextPeak)) : contextUsed,
         actualModel: str(c.model).trim(),
+        firstT: isoOk(c.firstT) ? c.firstT : null,
+        lastT: isoOk(c.lastT) ? c.lastT : (isoOk(c.t) ? c.t : null),
       });
     }
     return out;
   }
 
-  function computeTokenStats(raw, planModel) {
+  // ---- Token timeline (.tracker/token-timeline.jsonl), cached by size+mtime ----
+  const TIMELINE_FILE = join(TRK, 'token-timeline.jsonl');
+  const MAX_TIMELINE_BYTES = 64 * 1024 * 1024;
+  let timelineCache = { size: -1, mtimeMs: -1, recs: [] };
+  function normTimelineRec(e) {
+    if (!e || typeof e !== 'object' || !isoOk(e.t)) return null;
+    const n = v => (Number.isFinite(Number(v)) && Number(v) > 0 ? Math.round(Number(v)) : 0);
+    return { t: e.t, ms: Date.parse(e.t), agent: str(e.agent).slice(0, 120), in: n(e.in), cacheWrite: n(e.cacheWrite), cacheRead: n(e.cacheRead), out: n(e.out), model: str(e.model).slice(0, 120) };
+  }
+  async function loadTokenTimelineFile() {
+    let st; try { st = await fsp.stat(TIMELINE_FILE); } catch { timelineCache = { size: -1, mtimeMs: -1, recs: [] }; return null; }
+    if (!st.isFile()) return null;
+    if (st.size === timelineCache.size && st.mtimeMs === timelineCache.mtimeMs) return timelineCache.recs;
+    let txt = '';
+    try {
+      if (st.size > MAX_TIMELINE_BYTES) {
+        const fh = await fsp.open(TIMELINE_FILE, 'r');
+        try {
+          const buf = Buffer.alloc(MAX_TIMELINE_BYTES);
+          await fh.read(buf, 0, MAX_TIMELINE_BYTES, st.size - MAX_TIMELINE_BYTES);
+          txt = buf.toString('utf8');
+          txt = txt.slice(txt.indexOf('\n') + 1);
+        } finally { await fh.close(); }
+      } else txt = await fsp.readFile(TIMELINE_FILE, 'utf8');
+    } catch { return timelineCache.recs; }
+    const recs = [];
+    for (const line of txt.split('\n')) {
+      if (!line.trim()) continue;
+      let e; try { e = JSON.parse(line); } catch { continue; }
+      const r = normTimelineRec(e);
+      if (r) recs.push(r);
+    }
+    recs.sort((a, b) => a.ms - b.ms);
+    timelineCache = { size: st.size, mtimeMs: st.mtimeMs, recs };
+    return recs;
+  }
+  let lastTimeline = [];
+  async function getTokenTimeline() {
+    const fromFile = await loadTokenTimelineFile();
+    return fromFile || lastTimeline;
+  }
+
+  function tokenRates(recs, nowMs) {
+    const r = { in1m: 0, out1m: 0, cacheRead1m: 0, in5m: 0, out5m: 0, cacheRead5m: 0, series: [], lastT: null };
+    if (!recs.length) return r;
+    r.lastT = recs[recs.length - 1].t;
+    const MIN = 60000, N = 30;
+    const series = new Array(N).fill(0).map(() => ({ in: 0, out: 0 }));
+    const base = nowMs - N * MIN;
+    for (let i = recs.length - 1; i >= 0; i--) {
+      const x = recs[i];
+      if (x.ms < base) break;
+      if (x.ms > nowMs + 5000) continue;
+      const fin = x.in + x.cacheWrite;
+      const age = nowMs - x.ms;
+      if (age <= MIN) { r.in1m += fin; r.out1m += x.out; r.cacheRead1m += x.cacheRead; }
+      if (age <= 5 * MIN) { r.in5m += fin; r.out5m += x.out; r.cacheRead5m += x.cacheRead; }
+      const b = Math.min(N - 1, Math.max(0, Math.floor((x.ms - base) / MIN)));
+      series[b].in += fin; series[b].out += x.out;
+    }
+    r.in5m = Math.round(r.in5m / 5); r.out5m = Math.round(r.out5m / 5); r.cacheRead5m = Math.round(r.cacheRead5m / 5);
+    r.series = series;
+    return r;
+  }
+
+  function computeTokenStats(raw, planModel, pc) {
     const input = raw?.input || 0;
+    const cacheWrite = Math.min(input, raw?.cacheWrite || 0);
     const cacheRead = raw?.cacheRead || 0;
     const output = raw?.output || 0;
     const turns = raw?.turns || 0;
@@ -397,18 +455,18 @@ export function createTrackerServer(options = {}) {
     const contextPeak = raw?.contextPeak || 0;
     const actualModel = str(raw?.actualModel).trim();
     const total = input + cacheRead + output;
-    const modelKey = actualModel || planModel;
-    const contextWindow = /claude|opus|sonnet|haiku|fable/i.test(modelKey) ? 200000 : /gpt[-_]?oss/i.test(modelKey) ? 128000 : 1000000;
+    const res = resolveModel(actualModel, planModel, pc?.overrides);
+    const contextWindow = res.contextWindow;
     const contextPct = Math.min(100, +(contextPeak / contextWindow * 100).toFixed(1));
     const currentContextPct = Math.min(100, +(contextCurrent / contextWindow * 100).toFixed(1));
     const cacheHitPct = (input + cacheRead) > 0 ? +(cacheRead / (input + cacheRead) * 100).toFixed(1) : 0;
-    const tier = resolveTier(actualModel, planModel);
-    const rate = MODEL_PRICING[tier] || MODEL_PRICING.flash;
-    const estCostUsd = +((input * rate.in + cacheRead * rate.cache + output * rate.out) / 1e6).toFixed(4);
+    const estCostUsd = +estimateCost({ input, cacheWrite, cacheWrite5m: raw?.cacheWrite5m, cacheWrite1h: raw?.cacheWrite1h, cacheRead, output }, res.price, pc?.cacheWriteMult).toFixed(4);
     return {
-      input, cacheRead, output, total, turns,
+      input, cacheWrite, cacheRead, output, total, turns,
       contextCurrent, contextPeak, contextWindow, contextPct, currentContextPct,
-      cacheHitPct, actualModel, tier, estCostUsd,
+      cacheHitPct, actualModel, tier: res.tier, priceKey: res.priceKey,
+      priceUnverified: !!(res.priceUnverified && total > 0), estCostUsd,
+      firstT: raw?.firstT || null, lastT: raw?.lastT || null,
     };
   }
 
@@ -424,6 +482,7 @@ export function createTrackerServer(options = {}) {
           tasks: 0,
           turns: 0,
           input: 0,
+          cacheWrite: 0,
           cacheRead: 0,
           output: 0,
           total: 0,
@@ -436,7 +495,10 @@ export function createTrackerServer(options = {}) {
       g.tasks++;
       g.turns += r.turns;
       g.input += r.input;
+      g.cacheWrite += r.cacheWrite || 0;
       g.cacheRead += r.cacheRead;
+      if (r.priceUnverified) g.priceUnverified = true;
+      if (r.priceKey && r.total > 0) g.priceKey = g.priceKey && g.priceKey !== r.priceKey ? 'mixed' : r.priceKey;
       g.output += r.output;
       g.total += r.total;
       if (r.contextPeak > g.contextPeak) {
@@ -456,9 +518,17 @@ export function createTrackerServer(options = {}) {
   }
 
   async function buildState() {
-    const [plan, evs, checks, scan, gallery, artifacts, manualTokens] = await Promise.all([
+    const [plan, evs, checks, scan, gallery, artifacts, manualTokens, agentMap, pricingOv] = await Promise.all([
       loadPlan(), loadEvents(), loadChecks(), scanTree(), loadGallery(), loadArtifacts(), loadManualTokens(),
+      readAgentMap(ROOT), loadPricingOverrides(),
     ]);
+    const pc = pricingContext(pricingOv);
+    const transcriptRecs = [];
+    const fromTranscript = async (item) => {
+      const p = await parseTranscript(resolveTranscriptPath(item, agentMap));
+      if (p) for (const r of p.recs) if (r.t) transcriptRecs.push({ t: r.t, ms: Date.parse(r.t), agent: str(item.id), in: r.in, cacheWrite: r.cacheWrite, cacheRead: r.cacheRead, out: r.out, model: r.model });
+      return p;
+    };
     const planAgents = Array.isArray(plan.agents) ? plan.agents.filter(a => a && a.id) : [];
     const ids = new Set(planAgents.map(a => str(a.id)));
     const agentsIn = planAgents.map(a => ({ ...a, id: str(a.id), inPlan: true }));
@@ -467,7 +537,7 @@ export function createTrackerServer(options = {}) {
     const agentParsed = await Promise.all(agentsIn.map(async a => {
       const manual = manualTokens.get(a.id);
       if (manual) return manual;
-      return parseTranscript(resolveTranscriptPath(a));
+      return fromTranscript(a);
     }));
 
     const feed = [];
@@ -494,7 +564,7 @@ export function createTrackerServer(options = {}) {
       if (segs.length && endedAt) segs[segs.length - 1].to = endedAt;
       for (const e of list.slice(-120)) feed.push(e);
       const own = ownedLoc(a.owns, scan);
-      const tokens = computeTokenStats(agentParsed[idx], a.model);
+      const tokens = computeTokenStats(agentParsed[idx], a.model, pc);
       return {
         id: a.id, name: str(a.name, a.id), role: str(a.role, 'misc') || 'misc', model: str(a.model).toLowerCase(),
         phase: str(a.phase), wave: a.wave ?? null, desc: str(a.desc),
@@ -512,8 +582,8 @@ export function createTrackerServer(options = {}) {
       const c = plan.coordinator;
       const cid = str(c.id, 'coordinator') || 'coordinator';
       const manual = manualTokens.get(cid);
-      const parsed = manual || await parseTranscript(resolveTranscriptPath(c));
-      const tokens = computeTokenStats(parsed, c.model);
+      const parsed = manual || await fromTranscript({ ...c, id: cid });
+      const tokens = computeTokenStats(parsed, c.model, pc);
       coordinator = {
         id: cid,
         name: str(c.name, 'Main Coordinator'),
@@ -548,14 +618,37 @@ export function createTrackerServer(options = {}) {
         ...a.tokens,
       });
     }
+    // Token files for ids that are neither plan agents nor the coordinator (e.g. sub-xxxxxxxx subagents).
+    const knownIds = new Set(allTasks.map(t => t.id));
+    for (const [id, raw] of manualTokens) {
+      if (knownIds.has(id)) continue;
+      allTasks.push({ id, name: id, role: 'subagent', phase: 'unassigned', model: '', state: 'unplanned', ...computeTokenStats(raw, '', pc) });
+    }
+
+    // Live rates from token-timeline.jsonl (or, without it, from directly parsed transcripts).
+    if (transcriptRecs.length) { transcriptRecs.sort((a, b) => a.ms - b.ms); lastTimeline = transcriptRecs; }
+    const timeline = await getTokenTimeline();
+    const nowMs = Date.now();
+    const rates = tokenRates(timeline, nowMs);
+    const perAgentOut5 = new Map();
+    for (let i = timeline.length - 1; i >= 0; i--) {
+      const x = timeline[i];
+      if (nowMs - x.ms > 300000) break;
+      perAgentOut5.set(x.agent, (perAgentOut5.get(x.agent) || 0) + x.out);
+    }
+    for (const a of agents) a.tokens.outRate5m = Math.round((perAgentOut5.get(a.id) || 0) / 5);
+    if (coordinator) coordinator.tokens.outRate5m = Math.round((perAgentOut5.get(coordinator.id) || 0) / 5);
+
     const byTask = allTasks.slice().sort((a, b) => b.total - a.total || a.id.localeCompare(b.id));
-    const byModel = aggregateTokenGroups(allTasks, r => r.actualModel || r.model || 'unknown');
+    const byModel = aggregateTokenGroups(allTasks.filter(r => r.total > 0), r => r.actualModel || r.model || 'unknown');
     const byPhase = aggregateTokenGroups(allTasks, r => r.phase || 'unassigned');
     const byRole = aggregateTokenGroups(allTasks, r => r.role || 'misc');
 
-    let totIn = 0, totCache = 0, totOut = 0, totTurns = 0, maxCtxPeak = 0, maxCtxPct = 0, totCost = 0;
+    let totIn = 0, totCw = 0, totCache = 0, totOut = 0, totTurns = 0, maxCtxPeak = 0, maxCtxPct = 0, totCost = 0, unverified = false;
     for (const r of allTasks) {
       totIn += r.input;
+      totCw += r.cacheWrite || 0;
+      if (r.priceUnverified) unverified = true;
       totCache += r.cacheRead;
       totOut += r.output;
       totTurns += r.turns;
@@ -567,6 +660,7 @@ export function createTrackerServer(options = {}) {
     const tokenSummary = {
       totals: {
         input: totIn,
+        cacheWrite: totCw,
         cacheRead: totCache,
         output: totOut,
         total: totAll,
@@ -575,7 +669,10 @@ export function createTrackerServer(options = {}) {
         maxContextPct: maxCtxPct,
         cacheHitPct: (totIn + totCache) > 0 ? +(totCache / (totIn + totCache) * 100).toFixed(1) : 0,
         estCostUsd: +totCost.toFixed(4),
+        priceUnverified: unverified,
       },
+      rates,
+      pricing: { asOf: pc.asOf, note: PRICING_NOTE, cacheWriteMult: pc.cacheWriteMult, overridden: pc.overridden },
       byModel,
       byTask,
       byPhase,
@@ -640,6 +737,7 @@ export function createTrackerServer(options = {}) {
   async function refresh() {
     try {
       const s = await buildState();
+      try { checkAutoSongs(s); } catch (e) { log('auto-song', e?.message || e); }
       const body = JSON.stringify(s);
       const h = createHash('sha1').update(body).digest('hex');
       current = s;
@@ -675,6 +773,20 @@ export function createTrackerServer(options = {}) {
     const tmp = PRESETS_FILE + '.tmp' + process.pid;
     await fsp.writeFile(tmp, JSON.stringify(payloadObj, null, 2));
     await fsp.rename(tmp, PRESETS_FILE);
+  }
+  function readBodyBuffer(req, limit) {
+    return new Promise((resolveBody, rejectBody) => {
+      let size = 0, done = false;
+      const chunks = [];
+      req.on('data', c => {
+        if (done) return;
+        size += c.length;
+        if (size > limit) { done = true; rejectBody(new Error('payload too large')); req.resume(); return; }
+        chunks.push(c);
+      });
+      req.on('end', () => { if (!done) { done = true; resolveBody(Buffer.concat(chunks)); } });
+      req.on('error', e => { if (!done) { done = true; rejectBody(e); } });
+    });
   }
   function readBody(req, limit = 262144) {
     return new Promise((resolveBody, rejectBody) => {
@@ -890,6 +1002,118 @@ except Exception:
     }
   }
 
+  // ---- Songs: out/songs (live uploads + offline renders) ----
+  const SONGS_DIR = join(ROOT, 'out', 'songs');
+  const RENDER_MIN_INTERVAL_MS = options.renderMinIntervalMs ?? Number(process.env.TRACKER_SONG_DEBOUNCE_MS ?? 30000);
+  const AUTO_SONGS = options.autoSongs ?? !/^(0|false|no|off)$/i.test(String(process.env.TRACKER_AUTO_SONGS ?? '1'));
+  const songRender = { busy: null, lastStartAt: 0, pending: null, last: null };
+
+  async function listSongs() {
+    const out = [];
+    for (const d of await listDir(SONGS_DIR)) {
+      if (!d.isFile()) continue;
+      const ext = extname(d.name).toLowerCase();
+      if (!SONG_EXT.has(ext)) continue;
+      let st; try { st = await fsp.stat(join(SONGS_DIR, d.name)); } catch { continue; }
+      if (!st.size) continue;
+      const meta = await readJSON(join(SONGS_DIR, d.name.slice(0, -ext.length) + '.json'));
+      out.push({
+        name: d.name, size: st.size, mtime: st.mtimeMs,
+        url: '/files/out/songs/' + encodeURIComponent(d.name) + '?v=' + Math.round(st.mtimeMs),
+        kind: str(meta?.kind) || (ext === '.webm' || ext === '.ogg' ? 'live' : 'render'),
+        meta: meta && typeof meta === 'object' ? meta : null,
+      });
+    }
+    out.sort((a, b) => b.mtime - a.mtime);
+    return out.slice(0, 200);
+  }
+
+  function startSongRender(kind = 'session', opts = {}) {
+    const now = Date.now();
+    if (songRender.busy) {
+      songRender.pending = { kind, opts };
+      return { ok: false, busy: true, queued: true, error: 'A render is already running' };
+    }
+    if (!opts.force && now - songRender.lastStartAt < RENDER_MIN_INTERVAL_MS) {
+      return { ok: false, debounced: true, retryAfterMs: RENDER_MIN_INTERVAL_MS - (now - songRender.lastStartAt), error: 'Render debounced' };
+    }
+    songRender.lastStartAt = now;
+    const project = slugify(current?.project || lastGoodPlan?.project || 'project');
+    const safeKind = slugify(kind).slice(0, 24) || 'session';
+    const file = `${project}-${safeKind}-${stamp()}.wav`;
+    const outPath = join(SONGS_DIR, file);
+    const args = [SONG_BIN, '--root', ROOT, '--out', outPath, '--kind', safeKind, '--minutes', String(opts.minutes || 4)];
+    if (opts.preset) args.push('--preset', String(opts.preset).slice(0, 64));
+    songRender.busy = (async () => {
+      try {
+        await fsp.mkdir(SONGS_DIR, { recursive: true });
+        await execFileAsync(process.execPath, args, { timeout: 15 * 60 * 1000, maxBuffer: 4 * 1024 * 1024 });
+        songRender.last = { ok: true, file, at: new Date().toISOString() };
+        log('song rendered', file);
+      } catch (e) {
+        songRender.last = { ok: false, file, error: String(e?.message || e).slice(0, 300), at: new Date().toISOString() };
+        log('song render failed', e?.message || e);
+      } finally {
+        songRender.busy = null;
+        const p = songRender.pending; songRender.pending = null;
+        if (p) startSongRender(p.kind, { ...p.opts, force: true });
+      }
+    })();
+    return { ok: true, started: true, file, url: '/files/out/songs/' + encodeURIComponent(file) };
+  }
+
+  // Auto-render when a phase completes or all agents finish (transitions seen after startup only).
+  let prevPhaseStatus = null, prevAllDone = null;
+  function checkAutoSongs(s) {
+    const ph = new Map((s.phases || []).map(p => [p.id, p.status]));
+    const allDone = s.agents.length > 0 && s.agents.every(a => a.state === 'done');
+    if (prevPhaseStatus && AUTO_SONGS) {
+      for (const [id, st] of ph) if (st === 'done' && prevPhaseStatus.get(id) !== 'done' && prevPhaseStatus.has(id)) startSongRender(id, { force: true });
+      if (allDone && prevAllDone === false) startSongRender('final', { force: true });
+    }
+    prevPhaseStatus = ph; prevAllDone = allDone;
+  }
+
+  async function handleSongUpload(req, res, url) {
+    const ctype = str(req.headers['content-type']).toLowerCase().split(';')[0].trim();
+    const ext = ctype === 'audio/webm' ? '.webm' : ctype === 'audio/ogg' ? '.ogg' : null;
+    if (!ext) { res.writeHead(415, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ ok: false, error: 'Only audio/webm or audio/ogg accepted' })); }
+    const clen = Number(req.headers['content-length']);
+    if (Number.isFinite(clen) && clen > MAX_SONG_UPLOAD) {
+      res.writeHead(413, { 'Content-Type': 'application/json', Connection: 'close' });
+      res.end(JSON.stringify({ ok: false, error: 'Too large (max 50 MB)' }));
+      req.resume();
+      return;
+    }
+    let buf;
+    try { buf = await readBodyBuffer(req, MAX_SONG_UPLOAD); } catch (e) {
+      res.writeHead(413, { 'Content-Type': 'application/json', Connection: 'close' });
+      return res.end(JSON.stringify({ ok: false, error: 'Too large (max 50 MB)' }));
+    }
+    if (!buf.length) { res.writeHead(400, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ ok: false, error: 'Empty body' })); }
+    // Filename is server-generated; client may only pass a session token matching [a-z0-9]{6,32}.
+    const sess = /^[a-z0-9]{6,32}$/.test(str(url.searchParams.get('session'))) ? url.searchParams.get('session') : stamp().toLowerCase() + Math.random().toString(36).slice(2, 8);
+    const project = slugify(current?.project || lastGoodPlan?.project || 'project');
+    const base = `${project}-live-${sess}`;
+    const meta = {
+      project: str(current?.project || lastGoodPlan?.project).slice(0, 200),
+      from: isoOk(url.searchParams.get('from')) ? new Date(url.searchParams.get('from')).toISOString() : null,
+      to: isoOk(url.searchParams.get('to')) ? new Date(url.searchParams.get('to')).toISOString() : new Date().toISOString(),
+      preset: str(url.searchParams.get('preset')).replace(/[\u0000-\u001f]/g, '').slice(0, 80),
+      kind: 'live',
+      mime: ctype,
+      bytes: buf.length,
+    };
+    await fsp.mkdir(SONGS_DIR, { recursive: true });
+    const target = join(SONGS_DIR, base + ext);
+    const tmp = target + '.tmp.' + process.pid;
+    await fsp.writeFile(tmp, buf);
+    await fsp.rename(tmp, target);
+    await fsp.writeFile(join(SONGS_DIR, base + '.json'), JSON.stringify(meta, null, 2) + '\n');
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    return res.end(JSON.stringify({ ok: true, name: base + ext, url: '/files/out/songs/' + encodeURIComponent(base + ext), bytes: buf.length }));
+  }
+
   const server = http.createServer(async (req, res) => {
     try {
       const rawReq = req.url || '/';
@@ -970,6 +1194,54 @@ except Exception:
         const js = await readText(join(DASHBOARD_DIR, 'handbook.js'));
         res.writeHead(js ? 200 : 404, { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-store' });
         return res.end(js || '// handbook.js missing');
+      }
+      if (path === '/composer.mjs') {
+        const js = await readText(join(DASHBOARD_DIR, 'composer.mjs'));
+        res.writeHead(js ? 200 : 404, { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-store' });
+        return res.end(js || '// composer.mjs missing');
+      }
+      if (path === '/api/token-timeline') {
+        const sinceRaw = url.searchParams.get('since');
+        const limitRaw = url.searchParams.get('limit');
+        let since = -Infinity, limit = 1000;
+        if (sinceRaw != null && sinceRaw !== '') {
+          if (!isoOk(sinceRaw)) { res.writeHead(400, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ error: 'since must be an ISO timestamp' })); }
+          since = Date.parse(sinceRaw);
+        }
+        if (limitRaw != null) {
+          if (!/^\d{1,7}$/.test(limitRaw) || Number(limitRaw) < 1 || Number(limitRaw) > 5000) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ error: 'limit must be an integer in 1..5000' }));
+          }
+          limit = Number(limitRaw);
+        }
+        if (!current) await refresh();
+        const all = await getTokenTimeline();
+        let lo = 0, hi = all.length;
+        while (lo < hi) { const mid = (lo + hi) >> 1; if (all[mid].ms > since) hi = mid; else lo = mid + 1; }
+        const slice = all.slice(lo, lo + limit).map(({ ms: _ms, ...r }) => r);
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        return res.end(JSON.stringify({ records: slice, count: slice.length, total: all.length - lo, truncated: all.length - lo > slice.length, next: slice.length ? slice[slice.length - 1].t : null }));
+      }
+      if (path === '/api/songs' && req.method === 'GET') {
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        return res.end(JSON.stringify({ songs: await listSongs(), rendering: !!songRender.busy, last: songRender.last }));
+      }
+      if (path === '/api/songs' && req.method === 'POST') {
+        if (!isAllowedOrigin(req)) { res.writeHead(403, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ ok: false, error: 'Forbidden origin' })); }
+        return handleSongUpload(req, res, url);
+      }
+      if (path === '/api/songs/render' && req.method === 'POST') {
+        if (!isAllowedOrigin(req)) { res.writeHead(403, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ ok: false, error: 'Forbidden origin' })); }
+        let body = {};
+        try { body = JSON.parse((await readBody(req, 8192)) || '{}') || {}; } catch { body = {}; }
+        const minutes = Number(body.minutes);
+        const r = startSongRender('session', {
+          preset: typeof body.preset === 'string' ? body.preset : undefined,
+          minutes: Number.isFinite(minutes) && minutes >= 0.25 && minutes <= 30 ? minutes : 4,
+        });
+        res.writeHead(r.ok ? 202 : 429, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        return res.end(JSON.stringify(r));
       }
       if (path === '/session-tree-panel.js') {
         const js = await readText(join(DASHBOARD_DIR, 'session-tree-panel.js'));
@@ -1115,6 +1387,16 @@ except Exception:
       try { await refresh(); } finally { busy = false; }
     }, 1000));
     timers.push(setInterval(sampleHistory, 10000));
+    if (options.claudeTokens) {
+      const col = createCollector({ root: ROOT, sessionDirs: options.sessionDirs || [] });
+      let colBusy = false;
+      const runCol = async () => {
+        if (colBusy) return; colBusy = true;
+        try { await col.sync(); } catch (e) { log('claude-tokens', e?.message || e); } finally { colBusy = false; }
+      };
+      await runCol();
+      timers.push(setInterval(runCol, Math.max(1000, Number(options.claudeTokensIntervalMs) || 5000)));
+    }
     timers.push(setInterval(() => {
       for (const res of clients) { try { res.write(': ping\n\n'); } catch { clients.delete(res); } }
     }, 15000));
@@ -1137,7 +1419,7 @@ except Exception:
     return new Promise(res => server.close(() => res()));
   }
 
-  return { server, start, stop, refresh, buildState, root: ROOT };
+  return { server, start, stop, refresh, buildState, root: ROOT, startSongRender, songRender };
 }
 
 function parseArgs(argv) {
@@ -1152,6 +1434,10 @@ function parseArgs(argv) {
     else if (a.startsWith('--host=')) out.host = a.slice(7);
     else if (a === '--code-dirs' && i + 1 < argv.length) out.codeDirs = argv[++i];
     else if (a.startsWith('--code-dirs=')) out.codeDirs = a.slice(12);
+    else if (a === '--claude-tokens') out.claudeTokens = true;
+    else if (a === '--session-dir' && i + 1 < argv.length) (out.sessionDirs ||= []).push(argv[++i]);
+    else if (a.startsWith('--session-dir=')) (out.sessionDirs ||= []).push(a.slice(14));
+    else if (a === '--no-auto-songs') out.autoSongs = false;
     else if (a === '--help' || a === '-h') out.help = true;
   }
   return out;
@@ -1162,12 +1448,20 @@ function printHelp() {
 
 Usage:
   gantt-tracker [--root <dir>] [--port <n>] [--host <ip>] [--code-dirs <d1,d2>]
+                [--claude-tokens [--session-dir <dir>]...] [--no-auto-songs]
 
 Options:
   --root <dir>       Repository root containing .tracker/ (env: TRACKER_ROOT, default: cwd)
   --port <n>         HTTP port (env: TRACKER_PORT, default: 4780; 0 for ephemeral)
   --host <ip>        Bind address (env: TRACKER_HOST, default: 127.0.0.1)
   --code-dirs <list> Comma-separated dirs for LOC scan (env: TRACKER_CODE_DIRS)
+  --claude-tokens    Poll Claude Code transcripts in-process (agents.map.json + --session-dir)
+                     and write .tracker/tokens/*.json + token-timeline.jsonl (best-effort)
+  --session-dir <d>  Claude Code session dir to auto-discover subagent transcripts (repeatable)
+  --no-auto-songs    Do not auto-render out/songs/*.wav on phase/final completion
+                     (env: TRACKER_AUTO_SONGS=0)
+Env: TRACKER_CACHE_TTL=5m|1h (cache-write x1.25|x2.0), TRACKER_CACHE_WRITE_MULT=<n>,
+     TRACKER_SONG_DEBOUNCE_MS (default 30000)
   -h, --help         Show this help`);
 }
 

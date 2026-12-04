@@ -188,6 +188,38 @@ header{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:18px;align-item
 .c-foot .pct{margin-left:auto;color:var(--sc);font-weight:800}
 .c-tok{display:flex;justify-content:space-between;gap:6px;margin-top:6px;font:500 10px/1.2 var(--mono);color:var(--ink3);white-space:nowrap;overflow:hidden}
 .c-tok b{color:var(--ink2);font-weight:600}
+/* Token KPI strip, per-agent token chips, per-model breakdown, songs */
+.tokstrip{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;margin:-6px 0 14px;padding:8px;border:1px solid var(--line2);border-radius:6px;background:linear-gradient(90deg,color-mix(in srgb,var(--accent) 9%,var(--panel)),var(--panel))}
+.tk{display:flex;flex-direction:column;gap:3px;padding:4px 10px;border-left:2px solid var(--line2);min-width:0}
+.tk .l{font:700 9px/1 var(--mono);letter-spacing:.14em;color:var(--ink3);text-transform:uppercase;white-space:nowrap}
+.tk .v{font:800 22px/1.1 var(--mono);font-variant-numeric:tabular-nums;color:var(--accent);white-space:nowrap}
+.tk .s{font:500 10px/1.2 var(--mono);color:var(--ink2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tk svg{display:block;width:100%;height:22px}
+.tk.cost .v{color:var(--tabby)}
+.tk.rate .v{color:var(--done)}
+.chips{display:flex;flex-wrap:wrap;gap:4px;margin-top:6px}
+.c-tok.chips{justify-content:flex-start;overflow:visible;white-space:normal}
+.chip{font:700 10px/1 var(--mono);padding:3px 6px;border-radius:3px;border:1px solid var(--line);background:var(--bg2);color:var(--ink2);white-space:nowrap;font-variant-numeric:tabular-nums}
+.chip i{font-style:normal;color:var(--ink3);font-weight:600;margin-right:3px}
+.chip.cost{color:var(--tabby);border-color:color-mix(in srgb,var(--tabby) 45%,transparent)}
+.chip.live{color:var(--done);border-color:color-mix(in srgb,var(--done) 45%,transparent)}
+.chip.cctx-warn{color:var(--run)}.chip.cctx-crit{color:var(--failed)}
+.chip.none{opacity:.6}
+.unv{color:var(--run);cursor:help;font-size:.8em;margin-left:2px}
+.mtok{margin-top:10px;border-top:1px dashed var(--line);padding-top:8px}
+.mtok-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 8px;margin:6px 0;font:600 11px/1.3 var(--mono)}
+.mtok-row .n{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mtok-row .c{color:var(--tabby);text-align:right;font-variant-numeric:tabular-nums}
+.mtok-row .b{grid-column:1/-1;height:6px;background:var(--bg2);border:1px solid var(--line);border-radius:3px;overflow:hidden;display:flex}
+.mtok-row .b i{display:block;height:100%}
+.mtok-row .s{grid-column:1/-1;color:var(--ink3);font-size:10px}
+.price-note{font:500 9.5px/1.3 var(--mono);color:var(--ink3);margin-top:6px}
+.song-row{padding:8px 0;border-bottom:1px dashed var(--line)}
+.song-h{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:5px;min-width:0}
+.song-h b{font:700 11px/1.2 var(--mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:60%}
+.song-sub{font:500 10px/1.2 var(--mono);color:var(--ink3)}
+.song-row audio{width:100%;height:32px}
+#songsList{max-height:340px;overflow-y:auto}
 .ctx-wrap{margin-top:4px}
 .ctx-lbl{display:flex;justify-content:space-between;font:500 9.5px/1.2 var(--mono);color:var(--ink3);margin-bottom:2px}
 .ctx-lbl b{color:var(--ink2)}
@@ -365,6 +397,7 @@ footer{margin-top:20px;color:var(--ink3);font:500 10.5px/1 var(--mono);text-alig
   </header>
 
   <div class="strip" id="stats"></div>
+  <div class="tokstrip" id="tokStrip" aria-label="Token usage KPIs"></div>
   <div class="phases" id="phases"></div>
 
   <!-- TOP PANEL: COLLAPSIBLE PARALLEL GANTT CHART -->
@@ -425,6 +458,19 @@ footer{margin-top:20px;color:var(--ink3);font:500 10.5px/1 var(--mono);text-alig
       </div>
     </div>
     <div id="tokBody"></div>
+  </section>
+
+  <!-- SONGS: live recordings + offline renders in out/songs -->
+  <section class="panel mb" id="songsPanel">
+    <div class="hd">
+      <h2>Songs<span class="sub">out/songs · agent activity as music</span></h2>
+      <span class="sp"></span>
+      <span class="mono" style="font-size:10px;color:var(--ink3)" id="songsStatus"></span>
+      <span class="mono" style="font-size:10px;color:var(--ink3)" id="songsRecStatus"></span>
+      <button class="btn" id="songsRenderBtn" type="button" title="Render the whole session history to a WAV (bin/song.mjs)">♫ RENDER SESSION SONG</button>
+      <button class="btn" id="songsRecBtn" type="button" title="Record the live Sound Studio output (autosaves every 5 minutes)">● RECORD LIVE</button>
+    </div>
+    <div id="songsList"><div class="empty"><b>No songs yet</b>Render the session or record live audio.</div></div>
   </section>
 
   <!-- LOWER DETAILS: BUILDS / LOC / CHECKS -->
@@ -634,12 +680,8 @@ function renderHeader() {
     ['failed', 'Failed', S.counts.failed, SCOL_HEX.failed],
     ['files', 'Files', fmtN(S.totals.files), 'var(--accent)'],
     ['loc', 'Lines of Code', fmtN(S.totals.loc), 'var(--tabby)'],
-    ['tok_total', 'Total Tokens', fmtTok(ts.total), 'var(--accent)'],
-    ['tok_out', 'Output Tokens', fmtTok(ts.output), 'var(--done)'],
-    ['tok_cache', 'Cache Hit %', (ts.cacheHitPct ?? 0) + '%', 'var(--note)'],
-    ['tok_ctx', 'Peak Context', fmtTok(ts.contextPeak) + ' (' + (ts.maxContextPct ?? 0) + '%)', (ts.maxContextPct > 85 ? 'var(--failed)' : ts.maxContextPct >= 60 ? 'var(--run)' : 'var(--accent)')],
-    ['tok_cost', 'Est. Cost', fmtUsd(ts.estCostUsd), 'var(--tabby)'],
   ];
+  renderTokStrip(ts);
   keyed($('stats'), defs, d => d[0], () => { const e = h('div', 'stat'); e.innerHTML = '<div class="l"><i></i><span></span></div><div class="v"></div>'; return e; }, (e, d) => {
     txt(e.querySelector('.l span'), d[1]); e.querySelector('.l i').style.background = d[3]; txt(e.querySelector('.v'), d[2]);
   });
@@ -654,6 +696,37 @@ function renderHeader() {
   const donePh = S.phases.filter(x => x.status === 'done').length;
   txt($('tlActive'), S.counts.running);
   txt($('tlPhases'), donePh + '/' + S.phases.length);
+}
+function sparkline(vals, color) {
+  const max = Math.max(1, ...vals);
+  const pts = vals.map((v, i) => (i / Math.max(1, vals.length - 1) * 100).toFixed(1) + ',' + (21 - v / max * 19).toFixed(1)).join(' ');
+  return '<svg viewBox="0 0 100 22" preserveAspectRatio="none"><polyline points="' + pts + '" fill="none" stroke="' + color + '" stroke-width="1.6" vector-effect="non-scaling-stroke"/></svg>';
+}
+function renderTokStrip(ts) {
+  const sum = S.tokenSummary || {};
+  const r = sum.rates || {};
+  const pr = sum.pricing || {};
+  const ser = r.series || [];
+  const unv = ts.priceUnverified ? '<span class="unv" title="Some models have no verified list price; priced as their family\'s newest listed version">⚠ unverified</span>' : '';
+  const ctxCol = ts.maxContextPct > 85 ? 'var(--failed)' : ts.maxContextPct >= 60 ? 'var(--run)' : 'var(--accent)';
+  const tiles = [
+    ['total', '', 'Project Tokens', fmtTok(ts.total), 'in ' + fmtTok(ts.input) + ' · cw ' + fmtTok(ts.cacheWrite) + ' · cr ' + fmtTok(ts.cacheRead) + ' · out ' + fmtTok(ts.output)],
+    ['cost', 'cost', 'Est. Cost', fmtUsd(ts.estCostUsd), (pr.note || 'est., API list price') + ' · ' + (pr.asOf || '') + (pr.overridden ? ' · override' : ''), unv],
+    ['inr', 'rate', 'In / min', fmtTok(r.in1m), '1m · 5m avg ' + fmtTok(r.in5m) + '/min', sparkline(ser.map(x => x.in), 'var(--accent)')],
+    ['outr', 'rate', 'Out / min', fmtTok(r.out1m), '1m · 5m avg ' + fmtTok(r.out5m) + '/min', sparkline(ser.map(x => x.out), 'var(--done)')],
+    ['cache', '', 'Cache Hit', (ts.cacheHitPct ?? 0) + '%', 'cache write ×' + (pr.cacheWriteMult ?? 2) + ' input price'],
+    ['ctx', '', 'Peak Context', fmtTok(ts.contextPeak), (ts.maxContextPct ?? 0) + '% of window · ' + (ts.turns || 0) + ' turns'],
+    ['last', '', 'Last Token Event', r.lastT ? ago(r.lastT) : '—', r.lastT ? hhmm(r.lastT) : 'no token-timeline yet'],
+  ];
+  keyed($('tokStrip'), tiles, d => d[0], () => { const e = h('div', 'tk'); e.innerHTML = '<div class="l"></div><div class="v"></div><div class="s"></div><div class="x"></div>'; return e; }, (e, d) => {
+    cls(e, 'tk ' + d[1]);
+    e.querySelector('.l').innerHTML = esc(d[2]) + (d[0] === 'cost' && d[5] ? ' ' + d[5] : '');
+    txt(e.querySelector('.v'), d[3]);
+    if (d[0] === 'ctx') e.querySelector('.v').style.color = ctxCol;
+    txt(e.querySelector('.s'), d[4]);
+    const x = e.querySelector('.x'); const html = d[0] === 'cost' ? '' : (d[5] || '');
+    if (x._h !== html) { x.innerHTML = html; x._h = html; }
+  });
 }
 function tickHeader() {
   const s = t0();
@@ -766,9 +839,16 @@ function renderTimeline() {
     const last = segs[segs.length - 1];
     if (last) {
       const ex = x(last.e);
-      attr(r.lbl, 'x', ex + 6); attr(r.lbl, 'y', cy + 3.5);
+      attr(r.lbl, 'y', cy + 3.5);
       attr(r.lbl, 'fill', SCOL_HEX[a.state] || '#aaa');
-      txt(r.lbl, a.state === 'done' ? '✓ ' + dur(ms(a.endedAt) - ms(a.startedAt)) : a.state === 'failed' ? '✕ failed' : (a.pct != null ? Math.round(a.pct) + '%' : ''));
+      const tk = a.tokens || {};
+      const tokTxt = tk.total > 0 ? ' · ' + fmtTok(tk.total) + ' tok · ' + fmtUsd(tk.estCostUsd) : '';
+      const lblTxt = (a.state === 'done' ? '✓ ' + dur(ms(a.endedAt) - ms(a.startedAt)) : a.state === 'failed' ? '✕ failed' : (a.pct != null ? Math.round(a.pct) + '%' : '')) + tokTxt;
+      txt(r.lbl, lblTxt);
+      const estW = lblTxt.length * 6.2;
+      const sx = x(segs[0].f);
+      if (ex + 6 + estW > G.W - 2 && sx - 6 - estW > X0) { attr(r.lbl, 'x', sx - 6); attr(r.lbl, 'text-anchor', 'end'); }
+      else { attr(r.lbl, 'x', ex + 6); attr(r.lbl, 'text-anchor', 'start'); }
       attr(r.head, 'cx', ex); attr(r.head, 'cy', cy); attr(r.head, 'fill', SCOL_HEX[a.state]);
       attr(r.head, 'opacity', a.state === 'running' ? 1 : 0);
     } else { txt(r.lbl, ''); attr(r.head, 'opacity', 0); }
@@ -788,6 +868,8 @@ function tlHover(e) {
   let html = '<b>' + esc(a.name) + '</b> ' + (a.model ? '<span class="' + modelCls(a.model) + '">' + esc(a.model) + '</span>' : '') + '<br>';
   html += '<span style="color:' + (SCOL_HEX[a.state] || '#ccc') + '">' + a.state.toUpperCase() + '</span>' + (a.pct != null ? ' · ' + Math.round(a.pct) + '%' : '') + '<br>';
   if (s) html += hhmm(s.f) + ' → ' + (s.to ? hhmm(s.e) : 'now') + ' (' + dur(s.e - s.f) + ')<br>';
+  const tk = a.tokens || {};
+  if (tk.total > 0) html += 'in <b>' + fmtTok(tk.input) + '</b> · out <b>' + fmtTok(tk.output) + '</b> · cache <b>' + fmtTok(tk.cacheRead) + '</b> · <b>' + fmtUsd(tk.estCostUsd) + '</b> · ctx ' + (tk.contextPct || 0) + '%<br>';
   if (a.lastMsg) html += '<span>' + esc(a.lastMsg.slice(0, 150)) + '</span>';
   showTip(html, e);
 }
@@ -836,12 +918,20 @@ function updateCard(e, a) {
   txt(e.querySelector('.c-msg'), a.lastMsg || a.desc || '');
   const tk = a.tokens || {};
   const cTok = e.querySelector('.c-tok');
-  if (tk.turns > 0 || tk.total > 0) {
-    cTok.innerHTML = '<span>In <b>' + fmtTok(tk.input) + '</b> / Out <b>' + fmtTok(tk.output) + '</b> / Tot <b>' + fmtTok(tk.total) + '</b></span><span><b>' + (tk.turns || 0) + '</b>t</span>';
-  } else {
-    cTok.innerHTML = '<span>No token data</span><span>0t</span>';
-  }
   const ctxPct = Math.min(100, Number(tk.contextPct) || 0);
+  let chipHtml;
+  if (tk.turns > 0 || tk.total > 0) {
+    chipHtml = '<span class="chip"><i>in</i>' + fmtTok(tk.input) + '</span>' +
+      '<span class="chip"><i>out</i>' + fmtTok(tk.output) + '</span>' +
+      '<span class="chip"><i>cache</i>' + fmtTok(tk.cacheRead) + '</span>' +
+      '<span class="chip cost" title="' + esc((tk.priceKey || tk.tier || '') + ' · est., API list price') + '">' + fmtUsd(tk.estCostUsd) + (tk.priceUnverified ? '<span class="unv" title="price unverified">⚠</span>' : '') + '</span>' +
+      '<span class="chip c' + ctxCls(ctxPct) + '"><i>ctx</i>' + ctxPct.toFixed(0) + '%</span>' +
+      (tk.outRate5m > 0 ? '<span class="chip live" title="output tokens/min, 5-minute average"><i>out</i>' + fmtTok(tk.outRate5m) + '/m</span>' : '') +
+      '<span class="chip"><i>turns</i>' + (tk.turns || 0) + '</span>';
+  } else {
+    chipHtml = '<span class="chip none">no token data</span>';
+  }
+  if (cTok._h !== chipHtml) { cTok.innerHTML = chipHtml; cTok._h = chipHtml; cTok.className = 'c-tok chips'; }
   const ctxWin = fmtTok(tk.contextWindow || 1000000).replace(/\.0([kM])$/, '$1');
   txt(e.querySelector('.ctx-v'), 'ctx ' + fmtTok(tk.contextPeak || 0) + ' / ' + ctxWin + ' (' + ctxPct.toFixed(1) + '%)');
   const ctxFill = e.querySelector('.ctx-bar>i');
@@ -859,11 +949,11 @@ function renderTokens() {
   const sum = S && S.tokenSummary;
   if (!sum || !sum.totals) return emptyState(box, 'No token telemetry yet', 'Transcripts and token overrides appear here.');
   const tot = sum.totals;
-  txt($('tokSub'), fmtTok(tot.total) + ' total · ' + tot.turns + ' turns · ' + tot.cacheHitPct + '% cache · ' + fmtUsd(tot.estCostUsd));
+  txt($('tokSub'), fmtTok(tot.total) + ' total · ' + tot.turns + ' turns · ' + tot.cacheHitPct + '% cache · ' + fmtUsd(tot.estCostUsd) + ' (' + ((sum.pricing && sum.pricing.note) || 'est., API list price') + ', ' + ((sum.pricing && sum.pricing.asOf) || '') + ')');
   if (tokTab === 'totals') {
     const cards = [
       ['Total Tokens', fmtTok(tot.total), 'In ' + fmtTok(tot.input) + ' + Cache ' + fmtTok(tot.cacheRead) + ' + Out ' + fmtTok(tot.output)],
-      ['Input (Uncached)', fmtTok(tot.input), tot.turns + ' model turns'],
+      ['Input (incl. cache write)', fmtTok(tot.input), 'cache write ' + fmtTok(tot.cacheWrite) + ' · ' + tot.turns + ' model turns'],
       ['Cache Read', fmtTok(tot.cacheRead), tot.cacheHitPct + '% cache hit rate'],
       ['Output Tokens', fmtTok(tot.output), tot.total ? ((tot.output / tot.total * 100).toFixed(1) + '% of total') : '0%'],
       ['Peak Context', fmtTok(tot.contextPeak), tot.maxContextPct + '% max window'],
@@ -890,6 +980,7 @@ function renderTokens() {
     ['actualModel', tokTab === 'task' ? 'Actual Model' : 'Tier / Tasks', false],
     ['turns', 'Turns', true],
     ['input', 'Input', true],
+    ['cacheWrite', 'Cache Write', true],
     ['cacheRead', 'Cache Read', true],
     ['output', 'Output', true],
     ['total', 'Total', true],
@@ -918,12 +1009,13 @@ function renderTokens() {
       '<td>' + modTxt + '</td>' +
       '<td class="num">' + (r.turns || 0) + '</td>' +
       '<td class="num">' + fmtTok(r.input) + '</td>' +
+      '<td class="num">' + fmtTok(r.cacheWrite) + '</td>' +
       '<td class="num">' + fmtTok(r.cacheRead) + '</td>' +
       '<td class="num">' + fmtTok(r.output) + '</td>' +
       '<td class="num"><b>' + fmtTok(r.total) + '</b></td>' +
       '<td class="num">' + (r.cacheHitPct || 0).toFixed(1) + '%</td>' +
       '<td class="num"><div class="tok-ctx"><span>' + fmtTok(r.contextPeak) + '/' + ctxWin + ' (' + pct.toFixed(1) + '%)</span><span class="tok-mbar"><i class="' + ctxCls(pct) + '" style="width:' + pct + '%"></i></span></div></td>' +
-      '<td class="num">' + fmtUsd(r.estCostUsd) + '</td>' +
+      '<td class="num">' + fmtUsd(r.estCostUsd) + (r.priceUnverified ? '<span class="unv" title="price unverified">⚠</span>' : '') + '</td>' +
     '</tr>';
   }).join('') + '</tbody>';
 
@@ -931,6 +1023,7 @@ function renderTokens() {
     '<td>TOTALS</td><td>' + rows.length + ' groups</td>' +
     '<td class="num">' + tot.turns + '</td>' +
     '<td class="num">' + fmtTok(tot.input) + '</td>' +
+    '<td class="num">' + fmtTok(tot.cacheWrite) + '</td>' +
     '<td class="num">' + fmtTok(tot.cacheRead) + '</td>' +
     '<td class="num">' + fmtTok(tot.output) + '</td>' +
     '<td class="num">' + fmtTok(tot.total) + '</td>' +
@@ -963,6 +1056,27 @@ function renderModels() {
     const r = e.querySelector('.run'); r.style.left = (c.done / max * 100) + '%'; r.style.width = (c.run / max * 100) + '%';
     txt(e.querySelector('.c'), c.done + '/' + c.n + ' done');
   });
+  renderModelTokens();
+}
+function renderModelTokens() {
+  let box = $('modelTok');
+  if (!box) { box = h('div', 'mtok'); box.id = 'modelTok'; $('models').parentNode.appendChild(box); }
+  const sum = S.tokenSummary || {};
+  const rows = (sum.byModel || []).filter(r => r.total > 0);
+  const tot = sum.totals || {};
+  const pr = sum.pricing || {};
+  if (!rows.length) { const v = '<div class="price-note">No per-model token data yet.</div>'; if (box._h !== v) { box.innerHTML = v; box._h = v; } return; }
+  const maxCost = Math.max(1e-9, ...rows.map(r => r.estCostUsd));
+  const html = rows.map(r => {
+    const col = MCOL[r.tier] || 'var(--accent)';
+    const parts = [[r.input - (r.cacheWrite || 0), 'var(--accent)'], [r.cacheWrite || 0, 'var(--note)'], [r.cacheRead, 'color-mix(in srgb,var(--ink3) 60%,transparent)'], [r.output, 'var(--done)']];
+    const tt = Math.max(1, r.total);
+    return '<div class="mtok-row"><span class="n" style="color:' + col + '">' + esc(r.key) + (r.priceUnverified ? '<span class="unv" title="price unverified">⚠</span>' : '') + '</span><span class="c">' + fmtUsd(r.estCostUsd) + '</span>' +
+      '<span class="b" title="uncached in / cache write / cache read / out">' + parts.map(p => '<i style="width:' + (p[0] / tt * 100).toFixed(2) + '%;background:' + p[1] + '"></i>').join('') + '</span>' +
+      '<span class="s">' + fmtTok(r.total) + ' tok · ' + r.tasks + ' agents · ' + (r.cacheHitPct || 0) + '% cache · ' + (r.estCostUsd / Math.max(1e-9, tot.estCostUsd) * 100).toFixed(0) + '% of cost' + (r.priceKey ? ' · ' + esc(r.priceKey) : '') + '</span></div>';
+  }).join('') + '<div class="price-note">Est. cost: ' + esc(pr.note || 'est., API list price') + ' as of ' + esc(pr.asOf || '') + ' · cache writes at ×' + (pr.cacheWriteMult ?? 2) + ' input · bar: <span style="color:var(--accent)">in</span> / <span style="color:var(--note)">cache write</span> / cache read / <span style="color:var(--done)">out</span></div>';
+  if (box._h !== html) { box.innerHTML = html; box._h = html; }
+  void maxCost;
 }
 
 function renderFeed() {

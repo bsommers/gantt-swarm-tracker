@@ -1,13 +1,15 @@
 {
   "name": "gantt-swarm-tracker",
   "version": "0.1.0",
-  "description": "Zero-dependency local web host tracker with collapsible parallel Gantt chart, agent swarm cards, Tron 1977 themes, and live MP4 progress video replay",
+  "description": "Zero-dependency local web host tracker with collapsible parallel Gantt chart, agent swarm cards, token/cost analytics, generative agent-activity music, Tron 1977 themes, and live MP4 progress video replay",
   "type": "module",
   "license": "MIT",
   "bin": {
     "gantt-tracker": "./bin/serve.mjs",
     "gantt-track": "./bin/track.mjs",
-    "gantt-record": "./bin/recorder.mjs"
+    "gantt-record": "./bin/recorder.mjs",
+    "gantt-claude-tokens": "./bin/claude-tokens.mjs",
+    "gantt-song": "./bin/song.mjs"
   },
   "scripts": {
     "start": "node bin/serve.mjs",
@@ -23,6 +25,8 @@
     "dashboard",
     "sse",
     "timelapse",
-    "tron"
+    "tron",
+    "tokens",
+    "sonification"
   ]
 }
