@@ -4,7 +4,8 @@
 //   gantt-track [--root <dir>] <agentId> <start|progress|done|blocked|failed|note> [pct 0-100] "<message>"
 //   gantt-track [--root <dir>] --check <name> <pass|fail|running|skip> "<detail>"
 //   gantt-track [--root <dir>] --phase <phaseId> <pending|active|done>
-//   gantt-track [--root <dir>] --tokens <agentId> <input> <cacheRead> <output> [contextUsed] [model]
+//   gantt-track [--root <dir>] --tokens <agentId> <input> <cacheRead> <output> [contextUsed] [model] [--cache-write <n>]
+//     (input includes cache writes; --cache-write is the cache-creation subset, priced at input x TRACKER_CACHE_WRITE_MULT)
 import { mkdirSync, appendFileSync, writeFileSync, readFileSync, renameSync, existsSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 
@@ -20,19 +21,22 @@ function usage(msg, code = 2) {
   gantt-track [--root <dir>] <agentId> <${STATES.join('|')}> [pct] "<msg>"
   gantt-track [--root <dir>] --check <name> <${CHECKS.join('|')}> "<detail>"
   gantt-track [--root <dir>] --phase <phaseId> <${PHASES.join('|')}>
-  gantt-track [--root <dir>] --tokens <agentId> <input> <cacheRead> <output> [contextUsed] [model]`);
+  gantt-track [--root <dir>] --tokens <agentId> <input> <cacheRead> <output> [contextUsed] [model] [--cache-write <n>]`);
   process.exit(code);
 }
 
 const rawArgs = process.argv.slice(2);
 let rootOpt = null;
 let force = false;
+let cacheWriteOpt = null;
 const args = [];
 for (let i = 0; i < rawArgs.length; i++) {
   const a = rawArgs[i];
   if (a === '--root' && i + 1 < rawArgs.length) rootOpt = rawArgs[++i];
   else if (a.startsWith('--root=')) rootOpt = a.slice(7);
   else if (a === '--force') force = true;
+  else if (a === '--cache-write' && i + 1 < rawArgs.length) cacheWriteOpt = rawArgs[++i];
+  else if (a.startsWith('--cache-write=')) cacheWriteOpt = a.slice(14);
   else if (a === '--help' || a === '-h') usage('', 0);
   else args.push(a);
 }
@@ -139,6 +143,11 @@ if (args[0] === '--init') {
       usage('bad contextUsed');
     }
   }
+  let cacheWrite = 0;
+  if (cacheWriteOpt != null) {
+    cacheWrite = Number(cacheWriteOpt);
+    if (!Number.isFinite(cacheWrite) || cacheWrite < 0 || cacheWrite > input) usage('bad --cache-write (must be 0..input)');
+  }
   const tokDir = join(root, '.tracker/tokens');
   mkdirSync(tokDir, { recursive: true });
   const tokFile = join(tokDir, agentId.replace(/[^\w.-]/g, '_') + '.json');
@@ -146,6 +155,7 @@ if (args[0] === '--init') {
   writeFileSync(tmp, JSON.stringify({
     agent: agentId,
     input: Math.round(input),
+    cacheWrite: Math.round(cacheWrite),
     cacheRead: Math.round(cacheRead),
     output: Math.round(output),
     contextUsed: contextUsed == null ? Math.round(input + cacheRead) : Math.round(contextUsed),
