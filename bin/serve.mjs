@@ -32,9 +32,11 @@ const MIME = {
   '.zip': 'application/zip', '.apk': 'application/vnd.android.package-archive',
   '.gz': 'application/gzip', '.mp4': 'video/mp4', '.webm': 'video/webm',
   '.wav': 'audio/wav', '.mp3': 'audio/mpeg', '.ogg': 'audio/ogg', '.oga': 'audio/ogg',
+  '.flac': 'audio/flac', '.m4a': 'audio/mp4', '.mov': 'video/quicktime', '.ogv': 'video/ogg', '.m4v': 'video/mp4',
 };
 const SONG_EXT = new Set(['.wav', '.mp3', '.ogg', '.webm']);
 const MAX_SONG_UPLOAD = 50 * 1024 * 1024;
+const MAX_WAV_PEAK_BYTES = 64 * 1024 * 1024;
 const SONG_BIN = resolve(HERE, 'song.mjs');
 const slugify = v => String(v || '').toLowerCase().normalize('NFKD').replace(/[^\w\s-]/g, ' ').trim().replace(/[\s_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48) || 'project';
 const stamp = (d = new Date()) => d.toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
@@ -49,6 +51,51 @@ async function readJSON(p) {
 async function listDir(p) { try { return await fsp.readdir(p, { withFileTypes: true }); } catch { return []; } }
 const str = (v, d = '') => (typeof v === 'string' ? v : v == null ? d : String(v));
 const isoOk = s => typeof s === 'string' && !Number.isNaN(Date.parse(s));
+
+// RIFF/WAVE header walk. Returns {tag, ch, rate, bits, dataOff, dataLen, declaredLen} or null.
+// dataLen is clipped to the bytes actually present in buf.
+export function parseWav(buf) {
+  if (!buf || buf.length < 44 || buf.toString('latin1', 0, 4) !== 'RIFF' || buf.toString('latin1', 8, 12) !== 'WAVE') return null;
+  let off = 12, fmt = null;
+  while (off + 8 <= buf.length) {
+    const id = buf.toString('latin1', off, off + 4);
+    const len = buf.readUInt32LE(off + 4);
+    const body = off + 8;
+    if (id === 'fmt ' && body + 16 <= buf.length) {
+      fmt = { tag: buf.readUInt16LE(body), ch: buf.readUInt16LE(body + 2), rate: buf.readUInt32LE(body + 4), bits: buf.readUInt16LE(body + 14) };
+      if (fmt.tag === 0xFFFE && body + 26 <= buf.length) fmt.tag = buf.readUInt16LE(body + 24); // WAVE_FORMAT_EXTENSIBLE sub-format
+    } else if (id === 'data' && fmt) {
+      if (!fmt.ch || !fmt.rate || ![8, 16, 24, 32].includes(fmt.bits)) return null;
+      return { ...fmt, dataOff: body, dataLen: Math.max(0, Math.min(len, buf.length - body)), declaredLen: len };
+    }
+    off = body + len + (len & 1);
+  }
+  return null;
+}
+export function wavDuration(w) { return w && w.rate && w.ch && w.bits ? w.dataLen / (w.rate * w.ch * (w.bits / 8)) : 0; }
+// Peak envelope with n buckets in 0..1 (1/255 steps); samples at most 64 frames per bucket, all channels.
+export function computePeaks(buf, n) {
+  const w = parseWav(buf); if (!w) return null;
+  const bps = w.bits / 8, frame = bps * w.ch, frames = Math.floor(w.dataLen / frame);
+  const rd = o => (w.tag === 3 && w.bits === 32 ? buf.readFloatLE(o)
+    : w.bits === 16 ? buf.readInt16LE(o) / 32768
+    : w.bits === 8 ? (buf[o] - 128) / 128
+    : w.bits === 24 ? buf.readIntLE(o, 3) / 8388608
+    : buf.readInt32LE(o) / 2147483648);
+  const peaks = new Array(n).fill(0);
+  const meta = { duration: +wavDuration(w).toFixed(3), rate: w.rate, channels: w.ch, bits: w.bits };
+  if (!frames) return { ...meta, peaks };
+  for (let i = 0; i < n; i++) {
+    const a = Math.floor(i * frames / n), b = Math.max(a + 1, Math.floor((i + 1) * frames / n));
+    const step = Math.max(1, Math.floor((b - a) / 64));
+    let m = 0;
+    for (let f = a; f < b && f < frames; f += step) {
+      for (let c = 0; c < w.ch; c++) { const v = Math.abs(rd(w.dataOff + f * frame + c * bps)); if (v > m) m = v; }
+    }
+    peaks[i] = +(Math.round(Math.min(1, Number.isFinite(m) ? m : 0) * 255) / 255).toFixed(3);
+  }
+  return { ...meta, peaks };
+}
 
 export function createTrackerServer(options = {}) {
   const ROOT = resolve(options.root || process.env.TRACKER_ROOT || process.cwd());
@@ -253,28 +300,152 @@ export function createTrackerServer(options = {}) {
     } catch (e) { log('history', e); }
   }
 
-  async function walkImages(base, kind, acc) {
-    const stack = [base];
-    while (stack.length) {
-      const dir = stack.pop();
+  // ---- Media: images, videos and audio (.tracker/media.json adds extra confined roots) ----
+  // {"shots":["docs/screens"],"chars":["assets/models"],"textures":["assets/textures"],
+  //  "videos":["assets/video"],"audio":["assets/sfx"]}  (dirs relative to ROOT; "out"/"dist" are scanned top-level only)
+  const MEDIA_FILE = join(TRK, 'media.json');
+  const MEDIA_KEYS = [['shots', 'shot'], ['chars', 'char'], ['textures', 'tex'], ['videos', 'video'], ['audio', 'audio']];
+  const IMG_RE = /\.(png|gif|jpe?g|webp|svg)$/i;
+  const VIDEO_RE = /\.(mp4|webm|mov|ogv|m4v)$/i;
+  const AUDIO_RE = /\.(wav|mp3|ogg|oga|flac|m4a)$/i;
+  const MAX_MEDIA_DEPTH = 6;
+  const MAX_GALLERY_PER_KIND = 300;
+  let mediaCfgCache = { mtimeMs: -2, cfg: { dirs: [] } };
+  // A media dir must be a plain relative path inside ROOT: no absolute paths, no "..", no dot-dirs (.git, .tracker).
+  function safeMediaDir(d) {
+    if (typeof d !== 'string') return null;
+    const s = d.trim().replace(/\\/g, '/').replace(/^\.\/+/, '').replace(/\/+$/, '');
+    if (!s || s.length > 200 || s.includes('\0') || s.startsWith('/') || /^[a-z]:/i.test(s)) return null;
+    const parts = s.split('/');
+    if (parts.some(p => !p || p === '.' || p === '..' || p.startsWith('.'))) return null;
+    const abs = resolve(ROOT, s);
+    if (!abs.startsWith(ROOT + sep)) return null;
+    return parts.join('/');
+  }
+  async function loadMediaCfg() {
+    let st; try { st = await fsp.stat(MEDIA_FILE); } catch { st = null; }
+    const m = st ? st.mtimeMs : -1;
+    if (m === mediaCfgCache.mtimeMs) return mediaCfgCache.cfg;
+    const raw = st && st.size <= 65536 ? await readJSON(MEDIA_FILE) : null;
+    const cfg = { dirs: [] };
+    for (const [k] of MEDIA_KEYS) {
+      const list = raw && typeof raw === 'object' && Array.isArray(raw[k]) ? raw[k] : [];
+      cfg[k] = [...new Set(list.slice(0, 32).map(safeMediaDir).filter(Boolean))];
+      for (const d of cfg[k]) if (!cfg.dirs.includes(d)) cfg.dirs.push(d);
+    }
+    mediaCfgCache = { mtimeMs: m, cfg };
+    return cfg;
+  }
+  // Roots that /files and /api/wav-peaks may read from.
+  async function fileRoots() {
+    const cfg = await loadMediaCfg();
+    return ['out', 'dist', ...cfg.dirs.filter(d => d !== 'out' && d !== 'dist')];
+  }
+  // Strict confinement: the request must name a path under one root (lexically), and the file's realpath
+  // must stay inside that root's realpath (resolved once per request). A symlinked out/ or dist/ is fine;
+  // a symlink inside a root that points outside it is not.
+  async function resolveConfined(rel) {
+    if (typeof rel !== 'string' || !rel || rel.includes('\0')) return { status: 403 };
+    const abs = resolve(ROOT, rel);
+    const roots = await fileRoots();
+    const matches = roots.filter(b => abs.startsWith(join(ROOT, b) + sep)).sort((a, b) => b.length - a.length);
+    if (!matches.length) return { status: 403 };
+    let real;
+    try { real = await fsp.realpath(abs); } catch { return { status: 404 }; }
+    for (const b of matches) {
+      let realRoot;
+      try { realRoot = await fsp.realpath(join(ROOT, b)); } catch { continue; }
+      if (real.startsWith(realRoot + sep)) {
+        let st; try { st = await fsp.stat(real); } catch { return { status: 404 }; }
+        if (!st.isFile()) return { status: 404 };
+        return { status: 200, real, st, root: b };
+      }
+    }
+    return { status: 403 };
+  }
+
+  async function walkMedia(base, re, kind, acc, maxDepth = MAX_MEDIA_DEPTH, limit = 2000) {
+    const stack = [[base, 0]];
+    while (stack.length && acc.length < limit) {
+      const [dir, depth] = stack.pop();
       for (const d of await listDir(dir)) {
         if (d.name.startsWith('.')) continue;
         const p = join(dir, d.name);
-        if (d.isDirectory()) stack.push(p);
-        else if (d.isFile() && /\.(png|gif|jpe?g|webp|svg)$/i.test(d.name)) {
-          let st; try { st = await fsp.stat(p); } catch { continue; }
-          if (!st.size) continue;
+        let st; try { st = await fsp.stat(p); } catch { continue; } // follows symlinks; /files re-checks confinement
+        if (st.isDirectory()) { if (depth < maxDepth && !SKIP_DIRS.has(d.name) && d.name !== 'recording') stack.push([p, depth + 1]); }
+        else if (st.isFile() && re.test(d.name) && st.size > 0) {
           acc.push({ kind, path: relative(ROOT, p).split(sep).join('/'), name: d.name, mtime: st.mtimeMs, size: st.size });
         }
       }
     }
   }
+  const depthFor = d => (d === 'out' || d === 'dist' ? 0 : MAX_MEDIA_DEPTH);
+  const dedupe = list => { const seen = new Set(); return list.filter(x => !seen.has(x.path) && seen.add(x.path)); };
+
   async function loadGallery() {
+    const cfg = await loadMediaCfg();
     const acc = [];
-    await walkImages(join(ROOT, 'out', 'previews'), 'preview', acc);
-    await walkImages(join(ROOT, 'out', 'shots'), 'shot', acc);
+    for (const [k, kind] of MEDIA_KEYS.slice(0, 3)) {
+      for (const d of cfg[k]) {
+        const part = [];
+        await walkMedia(join(ROOT, d), IMG_RE, kind, part, depthFor(d));
+        // textures: only the base colour maps, not normal/roughness/AO
+        acc.push(...(kind === 'tex' ? part.filter(g => /_(color|diff|albedo|basecolor)\.(jpe?g|png|webp)$/i.test(g.name)) : part));
+      }
+    }
+    await walkMedia(join(ROOT, 'out', 'previews'), IMG_RE, 'preview', acc);
+    await walkMedia(join(ROOT, 'out', 'shots'), IMG_RE, 'shot', acc);
     acc.sort((a, b) => b.mtime - a.mtime);
-    return acc.slice(0, 200);
+    // Cap per kind (newest first) so a flood of screenshots cannot hide characters or textures.
+    const perKind = new Map();
+    return dedupe(acc).filter(g => { const n = (perKind.get(g.kind) || 0) + 1; perKind.set(g.kind, n); return n <= MAX_GALLERY_PER_KIND; });
+  }
+
+  // ---- WAV parsing + waveform peaks (PCM 8/16/24/32-bit and float32) ----
+  const peakCache = new Map(); // abs -> {mtimeMs, size, dur, n, out}
+  async function wavDurationOf(p, st) {
+    let c = peakCache.get(p);
+    if (c && c.mtimeMs === st.mtimeMs && c.size === st.size) return c.dur;
+    let dur = 0;
+    try {
+      const fh = await fsp.open(p, 'r');
+      try {
+        const b = Buffer.alloc(Math.min(st.size, 8192));
+        await fh.read(b, 0, b.length, 0);
+        const w = parseWav(b);
+        if (w) { w.dataLen = Math.max(0, Math.min(st.size - w.dataOff, w.declaredLen || Infinity)); dur = wavDuration(w); }
+      } finally { await fh.close(); }
+    } catch { dur = 0; }
+    if (peakCache.size > 2000) peakCache.clear();
+    peakCache.set(p, { mtimeMs: st.mtimeMs, size: st.size, dur, n: 0, out: null });
+    return dur;
+  }
+
+  async function loadMedia(gallery) {
+    const cfg = await loadMediaCfg();
+    const audio = [], videos = [];
+    for (const kind of ['music', 'sfx']) await walkMedia(join(ROOT, 'out', kind), AUDIO_RE, kind, audio);
+    for (const d of cfg.audio) await walkMedia(join(ROOT, d), AUDIO_RE, 'audio', audio, depthFor(d));
+    await walkMedia(join(ROOT, 'out', 'videos'), VIDEO_RE, 'video', videos);
+    for (const d of cfg.videos) await walkMedia(join(ROOT, d), VIDEO_RE, 'video', videos, depthFor(d));
+    const au = dedupe(audio).slice(0, 300);
+    for (const a of au) {
+      a.duration = /\.wav$/i.test(a.name) ? +(await wavDurationOf(join(ROOT, a.path), { mtimeMs: a.mtime, size: a.size })).toFixed(3) : null;
+      a.waveform = /\.wav$/i.test(a.name);
+    }
+    au.sort((a, b) => (a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind.localeCompare(b.kind)));
+    const vids = dedupe(videos).sort((a, b) => b.mtime - a.mtime).slice(0, 120);
+    const count = k => gallery.filter(g => g.kind === k).length;
+    return {
+      dirs: cfg.dirs,
+      audio: au,
+      videos: vids,
+      counts: {
+        images: gallery.length, shots: count('shot'), previews: count('preview'), chars: count('char'), textures: count('tex'),
+        audio: au.length, music: au.filter(a => a.kind === 'music').length, sfx: au.filter(a => a.kind === 'sfx').length,
+        videos: vids.length,
+      },
+    };
   }
   async function loadArtifacts() {
     const acc = [];
@@ -378,6 +549,44 @@ export function createTrackerServer(options = {}) {
       });
     }
     return out;
+  }
+
+  // ---- Legacy aggregate .tracker/tokens.json (written by the older per-repo tools/swarm-tracker/bin/tokens.mjs) ----
+  // {"updatedAt","estimate":true,"agents":{"<id>":{"input","output","cacheRead","cacheWrite","model","turns","tokens","cost"}},
+  //  "byTier":{...},"total":{...}}. Its "input" EXCLUDES cache writes, so it is converted to this protocol's convention.
+  // Per-agent .tracker/tokens/<id>.json files win over entries here.
+  const LEGACY_TOKENS_FILE = join(TRK, 'tokens.json');
+  let legacyTokCache = { mtimeMs: -2, data: null };
+  async function loadLegacyTokens() {
+    let st; try { st = await fsp.stat(LEGACY_TOKENS_FILE); } catch { st = null; }
+    if (!st || !st.isFile()) { legacyTokCache = { mtimeMs: -1, data: null }; return null; }
+    if (st.mtimeMs === legacyTokCache.mtimeMs) return legacyTokCache.data;
+    const raw = st.size <= 8 * 1024 * 1024 ? await readJSON(LEGACY_TOKENS_FILE) : null;
+    let data = null;
+    if (raw && typeof raw === 'object' && raw.agents && typeof raw.agents === 'object' && !Array.isArray(raw.agents)) {
+      const nn = v => (Number.isFinite(Number(v)) && Number(v) > 0 ? Math.round(Number(v)) : 0);
+      const agents = new Map();
+      for (const [id0, a] of Object.entries(raw.agents).slice(0, 2000)) {
+        const id = str(id0).slice(0, 120);
+        if (!id || !a || typeof a !== 'object') continue;
+        const cacheWrite = nn(a.cacheWrite), input = nn(a.input) + cacheWrite, cacheRead = nn(a.cacheRead);
+        agents.set(id, {
+          input, cacheWrite, cacheWrite5m: 0, cacheWrite1h: 0, cacheRead, output: nn(a.output),
+          turns: nn(a.turns) || 1, contextCurrent: 0, contextPeak: 0,
+          actualModel: str(a.model).trim().slice(0, 120), firstT: null, lastT: isoOk(raw.updatedAt) ? raw.updatedAt : null,
+          legacyCostUsd: Number.isFinite(Number(a.cost)) ? +Number(a.cost).toFixed(4) : null,
+        });
+      }
+      const t = raw.total && typeof raw.total === 'object' ? raw.total : {};
+      data = {
+        updatedAt: isoOk(raw.updatedAt) ? raw.updatedAt : null,
+        estimate: raw.estimate !== false,
+        agents,
+        reportedTotal: { tokens: nn(t.tokens), cost: Number.isFinite(Number(t.cost)) ? +Number(t.cost).toFixed(4) : 0 },
+      };
+    }
+    legacyTokCache = { mtimeMs: st.mtimeMs, data };
+    return data;
   }
 
   // ---- Token timeline (.tracker/token-timeline.jsonl), cached by size+mtime ----
@@ -518,10 +727,15 @@ export function createTrackerServer(options = {}) {
   }
 
   async function buildState() {
-    const [plan, evs, checks, scan, gallery, artifacts, manualTokens, agentMap, pricingOv] = await Promise.all([
+    const [plan, evs, checks, scan, gallery, artifacts, manualTokens, agentMap, pricingOv, legacyTokens] = await Promise.all([
       loadPlan(), loadEvents(), loadChecks(), scanTree(), loadGallery(), loadArtifacts(), loadManualTokens(),
-      readAgentMap(ROOT), loadPricingOverrides(),
+      readAgentMap(ROOT), loadPricingOverrides(), loadLegacyTokens(),
     ]);
+    const media = await loadMedia(gallery);
+    let legacyUsed = 0;
+    if (legacyTokens) {
+      for (const [id, raw] of legacyTokens.agents) if (!manualTokens.has(id)) { manualTokens.set(id, raw); legacyUsed++; }
+    }
     const pc = pricingContext(pricingOv);
     const transcriptRecs = [];
     const fromTranscript = async (item) => {
@@ -673,6 +887,10 @@ export function createTrackerServer(options = {}) {
       },
       rates,
       pricing: { asOf: pc.asOf, note: PRICING_NOTE, cacheWriteMult: pc.cacheWriteMult, overridden: pc.overridden },
+      legacy: legacyTokens ? {
+        file: '.tracker/tokens.json', updatedAt: legacyTokens.updatedAt, estimate: legacyTokens.estimate,
+        agents: legacyTokens.agents.size, used: legacyUsed, reportedTotal: legacyTokens.reportedTotal,
+      } : null,
       byModel,
       byTask,
       byPhase,
@@ -708,7 +926,7 @@ export function createTrackerServer(options = {}) {
       agents, counts, progress,
       tokenSummary,
       feed: feed.slice(0, 120),
-      checks, gallery, artifacts,
+      checks, gallery, artifacts, media,
       totals: scan.totals,
       loc: history.slice(-1500),
       recent,
@@ -1124,23 +1342,12 @@ except Exception:
       if (rawPath.startsWith('/files/')) {
         let rel = '';
         try { rel = decodeURIComponent(rawPath.slice(7)); } catch { rel = ''; }
-        if (!rel || rel.includes('\0')) { res.writeHead(403, { 'Content-Type': 'text/plain' }); return res.end('forbidden'); }
-        const abs = resolve(ROOT, rel);
-        const okBase = ['out', 'dist'].some(b => abs.startsWith(join(ROOT, b) + sep));
-        if (!okBase) { res.writeHead(403, { 'Content-Type': 'text/plain' }); return res.end('forbidden'); }
-        let st; try { st = await fsp.stat(abs); } catch { st = null; }
-        if (!st || !st.isFile()) { res.writeHead(404, { 'Content-Type': 'text/plain' }); return res.end('not found'); }
-        let real, rr;
-        try {
-          real = await fsp.realpath(abs);
-          rr = await fsp.realpath(ROOT);
-        } catch {
-          res.writeHead(403, { 'Content-Type': 'text/plain' });
-          return res.end('forbidden');
+        const hit = await resolveConfined(rel);
+        if (hit.status !== 200) {
+          res.writeHead(hit.status, { 'Content-Type': 'text/plain' });
+          return res.end(hit.status === 404 ? 'not found' : 'forbidden');
         }
-        if (!['out', 'dist'].some(b => real.startsWith(join(rr, b) + sep))) {
-          res.writeHead(403, { 'Content-Type': 'text/plain' }); return res.end('forbidden');
-        }
+        const { real, st } = hit;
         const ext = extname(real).toLowerCase();
         const mime = MIME[ext] || 'application/octet-stream';
         const secHeaders = { 'X-Content-Type-Options': 'nosniff' };
@@ -1148,9 +1355,10 @@ except Exception:
         const range = req.headers.range;
         if (range) {
           const m = /^bytes=(\d*)-(\d*)$/.exec(range);
-          if (m) {
-            const start = m[1] ? Number(m[1]) : 0;
-            const end = m[2] ? Math.min(Number(m[2]), st.size - 1) : st.size - 1;
+          if (m && (m[1] || m[2])) {
+            // "bytes=-N" is a suffix range (last N bytes)
+            const start = m[1] ? Number(m[1]) : Math.max(0, st.size - Number(m[2]));
+            const end = m[1] && m[2] ? Math.min(Number(m[2]), st.size - 1) : st.size - 1;
             if (start >= st.size || start > end) {
               res.writeHead(416, { 'Content-Range': `bytes */${st.size}` });
               return res.end();
@@ -1199,6 +1407,35 @@ except Exception:
         const js = await readText(join(DASHBOARD_DIR, 'composer.mjs'));
         res.writeHead(js ? 200 : 404, { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-store' });
         return res.end(js || '// composer.mjs missing');
+      }
+      if (path === '/api/tokens') {
+        const s = current || await buildState();
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        return res.end(JSON.stringify({ available: !!(s.tokenSummary && s.tokenSummary.totals.total > 0), ...s.tokenSummary }));
+      }
+      if (path === '/api/media') {
+        const gallery = await loadGallery();
+        const media = await loadMedia(gallery);
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        return res.end(JSON.stringify({ ...media, images: gallery }));
+      }
+      if (path === '/api/wav-peaks') {
+        const rel = str(url.searchParams.get('f'));
+        const n = Math.max(8, Math.min(512, parseInt(url.searchParams.get('n') || '96', 10) || 96));
+        if (!/\.wav$/i.test(rel)) { res.writeHead(403, { 'Content-Type': 'text/plain' }); return res.end('forbidden'); }
+        const hit = await resolveConfined(rel);
+        if (hit.status !== 200) { res.writeHead(hit.status, { 'Content-Type': 'text/plain' }); return res.end(hit.status === 404 ? 'not found' : 'forbidden'); }
+        if (hit.st.size > MAX_WAV_PEAK_BYTES) { res.writeHead(413, { 'Content-Type': 'text/plain' }); return res.end('too large'); }
+        let c = peakCache.get(hit.real);
+        if (!c || !c.out || c.mtimeMs !== hit.st.mtimeMs || c.size !== hit.st.size || c.n !== n) {
+          const r = computePeaks(await fsp.readFile(hit.real), n);
+          if (!r) { res.writeHead(422, { 'Content-Type': 'text/plain' }); return res.end('not a PCM wav'); }
+          c = { mtimeMs: hit.st.mtimeMs, size: hit.st.size, n, out: r, dur: r.duration };
+          if (peakCache.size > 2000) peakCache.clear();
+          peakCache.set(hit.real, c);
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
+        return res.end(JSON.stringify(c.out));
       }
       if (path === '/api/token-timeline') {
         const sinceRaw = url.searchParams.get('since');

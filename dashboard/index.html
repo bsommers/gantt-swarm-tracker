@@ -297,6 +297,28 @@ header{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:18px;align-item
 .thumb .cap{position:absolute;left:0;right:0;bottom:0;padding:14px 7px 5px;background:linear-gradient(transparent,rgba(2,6,13,.92));font:500 10px/1.2 var(--mono);color:#d8f6ff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .thumb .kd{position:absolute;top:5px;left:5px;font:800 8.5px/1 var(--mono);padding:3px 5px;border-radius:3px;background:rgba(2,6,13,.84);color:var(--accent);text-transform:uppercase}
 .tabs{display:flex;gap:4px}
+.thumb.k-char img,.thumb.k-tex img{object-fit:contain;padding:6px 6px 18px}
+.thumb.k-preview img{object-fit:contain;image-rendering:pixelated}
+.thumb .kd.k-shot{color:var(--sonnet)} .thumb .kd.k-char{color:var(--tabby)} .thumb .kd.k-tex{color:var(--done)}
+
+/* media: audio (waveforms) + video */
+.mt{display:grid;grid-template-columns:repeat(auto-fit,minmax(92px,1fr));gap:8px;margin-bottom:12px}
+.mt .stat .v{font-size:18px}
+.aud{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:8px;max-height:440px;overflow-y:auto}
+.arow{background:var(--bg2);border:1px solid var(--line);border-radius:6px;padding:7px 9px;display:flex;flex-direction:column;gap:5px;min-width:0}
+.arow .t{display:flex;align-items:center;gap:6px;font:600 11px/1.2 var(--mono);color:var(--ink2)}
+.arow .t b{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--ink)}
+.arow .t .d{color:var(--ink3);white-space:nowrap}
+.mkd{font:800 8.5px/1 var(--mono);letter-spacing:.1em;padding:3px 4px;border-radius:3px;background:color-mix(in srgb,var(--bg) 80%,transparent);border:1px solid var(--line);color:var(--accent);text-transform:uppercase}
+.mkd.music{color:var(--sonnet)} .mkd.sfx{color:var(--tabby)} .mkd.video{color:var(--opus)}
+.arow canvas{width:100%;height:34px;display:block;background:var(--panel2);border:1px solid var(--line);border-radius:3px;cursor:pointer}
+.arow .nowave{height:34px;display:flex;align-items:center;justify-content:center;font:500 10px var(--mono);color:var(--ink3);background:var(--panel2);border:1px dashed var(--line);border-radius:3px}
+.arow audio{width:100%;height:28px}
+.vgal{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:10px}
+.vcard{background:var(--bg2);border:1px solid var(--line);border-radius:6px;overflow:hidden;min-width:0}
+.vcard video{width:100%;aspect-ratio:16/9;display:block;background:#02060d}
+.vcard .t{display:flex;gap:6px;align-items:center;padding:6px 8px;font:600 10.5px/1.2 var(--mono);color:var(--ink2)}
+.vcard .t b{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--ink)}
 
 .tbl{width:100%;border-collapse:collapse;font:500 11.5px/1.3 var(--mono);table-layout:fixed}
 .tbl td{padding:5px 4px;border-bottom:1px dashed var(--line);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -489,9 +511,25 @@ footer{margin-top:20px;color:var(--ink3);font:500 10.5px/1 var(--mono);text-alig
         <button class="btn on" data-g="all">ALL</button>
         <button class="btn" data-g="shot">SCREENSHOTS</button>
         <button class="btn" data-g="preview">PREVIEWS</button>
+        <button class="btn" data-g="char">CHARACTERS</button>
+        <button class="btn" data-g="tex">TEXTURES</button>
       </div>
     </div>
     <div id="gallery"></div>
+  </section>
+
+  <!-- MEDIA: audio (WAV waveforms) + video, from out/ and .tracker/media.json roots -->
+  <section class="panel mb" id="mediaPanel">
+    <div class="hd">
+      <h2>Media<span class="sub" id="medsub"></span></h2>
+      <span class="sp"></span>
+      <div class="tabs" id="medTabs">
+        <button class="btn on" data-m="audio">AUDIO</button>
+        <button class="btn" data-m="video">VIDEO</button>
+      </div>
+    </div>
+    <div class="mt" id="mediaTotals"></div>
+    <div id="mediaBody"></div>
   </section>
 
   <!-- FILES & ARTIFACTS -->
@@ -565,7 +603,7 @@ const MCOL = {
   opus: '#b967ff', sonnet: '#38bdf8', haiku: '#34d399', fable: '#f472b6', gpt_oss: '#22d3ee',
 };
 const ROLE_ORDER = ['tooling', 'backend', 'android', 'ios', 'web', 'ui', 'docs', 'qa', 'integration', 'security'];
-let S = null, skew = 0, sortMode = 'role', galMode = 'all', tlZoom = 'all', tokTab = 'model', tokSortKey = 'total', tokSortDir = -1;
+let S = null, skew = 0, sortMode = 'role', galMode = 'all', medMode = 'audio', tlZoom = 'all', tokTab = 'model', tokSortKey = 'total', tokSortDir = -1;
 
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const now = () => Date.now() + skew;
@@ -947,9 +985,11 @@ function tickCard(e) { const a = e._a; if (!a) return; const d = agentElapsed(a)
 function renderTokens() {
   const box = $('tokBody');
   const sum = S && S.tokenSummary;
-  if (!sum || !sum.totals) return emptyState(box, 'No token telemetry yet', 'Transcripts and token overrides appear here.');
+  if (!sum || !sum.totals) return emptyState(box, 'No token telemetry yet', 'Transcripts, .tracker/tokens/*.json and legacy .tracker/tokens.json appear here.');
   const tot = sum.totals;
-  txt($('tokSub'), fmtTok(tot.total) + ' total · ' + tot.turns + ' turns · ' + tot.cacheHitPct + '% cache · ' + fmtUsd(tot.estCostUsd) + ' (' + ((sum.pricing && sum.pricing.note) || 'est., API list price') + ', ' + ((sum.pricing && sum.pricing.asOf) || '') + ')');
+  const lg = sum.legacy;
+  txt($('tokSub'), fmtTok(tot.total) + ' total · ' + tot.turns + ' turns · ' + tot.cacheHitPct + '% cache · ' + fmtUsd(tot.estCostUsd) + ' (' + ((sum.pricing && sum.pricing.note) || 'est., API list price') + ', ' + ((sum.pricing && sum.pricing.asOf) || '') + ')' +
+    (lg && lg.used ? ' · ' + lg.used + ' agents from ' + lg.file + (lg.updatedAt ? ' (' + ago(lg.updatedAt) + ')' : '') : ''));
   if (tokTab === 'totals') {
     const cards = [
       ['Total Tokens', fmtTok(tot.total), 'In ' + fmtTok(tot.input) + ' + Cache ' + fmtTok(tot.cacheRead) + ' + Out ' + fmtTok(tot.output)],
@@ -1173,22 +1213,110 @@ function renderLoc() {
 function niceStep(v) { const p = Math.pow(10, Math.floor(Math.log10(Math.max(v, 1)))); const n = v / p; return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10) * p; }
 function timeStep(msec) { const s = [10, 30, 60, 120, 300, 600, 900, 1800, 3600].map(x => x * 1000); for (const v of s) if (v >= msec) return v; return 3600000; }
 
-let galList = [];
+let galList = [], galAll = false;
 function renderGallery() {
   const box = $('gallery'), all = S.gallery || [];
-  galList = all.filter(g => galMode === 'all' || g.kind === galMode);
-  txt($('galsub'), all.length ? all.length + ' captures' : '');
-  if (!galList.length) return emptyState(box, 'No screenshots yet', 'Automated screenshots (out/shots/) and previews (out/previews/) appear here.');
-  if (!box._grid) { box.innerHTML = ''; box._empty = null; box._grid = h('div', 'gal'); box.appendChild(box._grid); }
+  const filt = all.filter(g => galMode === 'all' || g.kind === galMode);
+  galList = filt.slice(0, galAll ? filt.length : 24);
+  const kc = k => all.filter(g => g.kind === k).length;
+  txt($('galsub'), all.length ? all.length + ' images · ' + ['shot', 'preview', 'char', 'tex'].filter(kc).map(k => kc(k) + ' ' + (GAL_LABEL[k] || k)).join(' · ') : '');
+  if (!galList.length) return emptyState(box, 'No images yet', 'Screenshots (out/shots/), previews (out/previews/) and .tracker/media.json dirs (shots, chars, textures) appear here.');
+  if (!box._grid || box._empty) { box.innerHTML = ''; box._empty = null; box._grid = h('div', 'gal'); box._k = new Map(); box.appendChild(box._grid); }
   keyed(box._grid, galList, g => g.path, () => { const e = h('div', 'thumb'); e.innerHTML = '<img loading="lazy" alt=""><span class="kd"></span><span class="cap"></span>'; return e; }, (e, g) => {
     const src = '/files/' + g.path.split('/').map(encodeURIComponent).join('/') + '?v=' + Math.round(g.mtime);
     const img = e.querySelector('img'); if (img.getAttribute('src') !== src) img.setAttribute('src', src);
-    txt(e.querySelector('.kd'), g.kind);
-    txt(e.querySelector('.cap'), g.name);
+    cls(e, 'thumb k-' + g.kind);
+    const kd = e.querySelector('.kd'); cls(kd, 'kd k-' + g.kind); txt(kd, GAL_LABEL[g.kind] || g.kind);
+    txt(e.querySelector('.cap'), g.name); e.title = g.path;
     e.onclick = () => openLb(galList.findIndex(x => x.path === g.path));
   });
+  if (!box._more) { box._more = h('button', 'btn'); box._more.style.marginTop = '10px'; box._more.onclick = () => { galAll = !galAll; renderGallery(); }; }
+  if (filt.length > 24) { txt(box._more, galAll ? 'SHOW LATEST 24' : 'SHOW ALL ' + filt.length); if (box._more.parentNode !== box) box.appendChild(box._more); }
+  else if (box._more.parentNode) box._more.remove();
 }
 function openLb(i) { if (i < 0 || !galList[i]) return; const g = galList[i]; $('lbImg').src = '/files/' + g.path.split('/').map(encodeURIComponent).join('/') + '?v=' + Math.round(g.mtime); txt($('lbCap'), g.path + ' · ' + fmtB(g.size) + ' (Esc to close)'); $('lbOv').classList.add('on'); }
+
+const GAL_LABEL = { shot: 'shot', preview: 'preview', char: 'char', tex: 'texture' };
+// ---------- Media: audio with WAV waveform previews + video ----------
+const fileUrl = (p, mt) => '/files/' + p.split('/').map(encodeURIComponent).join('/') + (mt ? '?v=' + Math.round(mt) : '');
+const peakMem = new Map(); let curMedia = null;
+function cssVar(n, d) { return getComputedStyle(document.documentElement).getPropertyValue(n).trim() || d; }
+function drawPeaks(cv, peaks, frac) {
+  const W = cv.clientWidth || 280, H = cv.clientHeight || 34, dpr = Math.min(2, window.devicePixelRatio || 1);
+  if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); }
+  const c = cv.getContext('2d'); c.setTransform(dpr, 0, 0, dpr, 0, 0); c.clearRect(0, 0, W, H);
+  const played = cssVar('--tabby', '#ff9f1c'), rest = cssVar('--accent', '#00e5ff');
+  const n = peaks.length, bw = W / n, mid = H / 2;
+  for (let i = 0; i < n; i++) {
+    const a = Math.max(1, peaks[i] * (H - 4));
+    c.fillStyle = i / n < frac ? played : rest; c.globalAlpha = i / n < frac ? 1 : 0.72;
+    c.fillRect(Math.floor(i * bw), mid - a / 2, Math.max(1, Math.ceil(bw) - 1), a);
+  }
+  c.globalAlpha = 1;
+}
+function fmtDur(d) { return d >= 60 ? Math.floor(d / 60) + ':' + String(Math.round(d % 60)).padStart(2, '0') : d.toFixed(d < 10 ? 2 : 1) + 's'; }
+function exclusivePlay(el) { el.addEventListener('play', () => { if (curMedia && curMedia !== el) curMedia.pause(); curMedia = el; }); }
+function renderMedia() {
+  const m = S.media || { audio: [], videos: [], counts: {} }, c = m.counts || {};
+  const defs = [['images', 'Images', c.images || 0, 'var(--accent)'], ['music', 'Music', c.music || 0, 'var(--sonnet)'], ['sfx', 'SFX', c.sfx || 0, 'var(--tabby)'],
+    ['audio', 'Audio total', c.audio || 0, 'var(--done)'], ['videos', 'Videos', c.videos || 0, 'var(--opus)']];
+  keyed($('mediaTotals'), defs, d => d[0], () => { const e = h('div', 'stat'); e.innerHTML = '<div class="l"><i></i><span></span></div><div class="v"></div>'; return e; }, (e, d) => {
+    txt(e.querySelector('.l span'), d[1]); e.querySelector('.l i').style.background = d[3]; txt(e.querySelector('.v'), fmtN(d[2]));
+  });
+  txt($('medsub'), (c.audio || 0) + ' sounds · ' + (c.videos || 0) + ' videos' + (m.dirs && m.dirs.length ? ' · media.json: ' + m.dirs.join(', ') : ''));
+  const box = $('mediaBody');
+  if (medMode === 'video') {
+    const vs = m.videos || [];
+    if (!vs.length) return emptyState(box, 'No videos yet', 'MP4/WebM files in out/videos/ or .tracker/media.json "videos" dirs appear here.');
+    if (!box._vg || box._empty || box._mode !== 'video') { box.innerHTML = ''; box._empty = null; box._k = new Map(); box._ag = null; box._vg = h('div', 'vgal'); box.appendChild(box._vg); box._mode = 'video'; }
+    keyed(box._vg, vs, v => v.path, () => {
+      const e = h('div', 'vcard'); e.innerHTML = '<video controls preload="metadata" playsinline></video><div class="t"><span class="mkd video">video</span><b></b><span class="d"></span></div>';
+      exclusivePlay(e.querySelector('video')); return e;
+    }, (e, v) => {
+      const url = fileUrl(v.path, v.mtime), vid = e.querySelector('video');
+      if (vid.getAttribute('src') !== url) vid.setAttribute('src', url);
+      txt(e.querySelector('b'), v.name); e.querySelector('b').title = v.path; txt(e.querySelector('.d'), fmtB(v.size));
+    });
+    return;
+  }
+  const au = m.audio || [];
+  if (!au.length) return emptyState(box, 'No audio yet', 'WAV/MP3/OGG in out/music/, out/sfx/ or .tracker/media.json "audio" dirs appear here; WAVs get waveform previews.');
+  if (!box._ag || box._empty || box._mode !== 'audio') { box.innerHTML = ''; box._empty = null; box._k = new Map(); box._vg = null; box._ag = h('div', 'aud'); box.appendChild(box._ag); box._mode = 'audio'; }
+  keyed(box._ag, au, a => a.path, () => {
+    const e = h('div', 'arow'); e.innerHTML = '<div class="t"><span class="mkd"></span><b></b><span class="d"></span></div><canvas></canvas><audio controls preload="none"></audio>'; return e;
+  }, (e, a) => {
+    const kd = e.querySelector('.mkd'); cls(kd, 'mkd ' + a.kind); txt(kd, a.kind);
+    const b = e.querySelector('b'); txt(b, a.name.replace(/\.(wav|mp3|ogg|oga|flac|m4a)$/i, '')); b.title = a.path;
+    txt(e.querySelector('.d'), (a.duration ? fmtDur(a.duration) + ' · ' : '') + fmtB(a.size));
+    const url = fileUrl(a.path, a.mtime), el = e.querySelector('audio');
+    if (el.getAttribute('src') !== url) el.setAttribute('src', url);
+    let cv = e.querySelector('canvas');
+    if (!a.waveform) { if (cv) { const nw = h('div', 'nowave', 'no waveform preview (' + (a.name.split('.').pop() || '').toUpperCase() + ')'); cv.replaceWith(nw); } }
+    else if (cv) {
+      const key = a.path + '@' + Math.round(a.mtime);
+      if (cv._key !== key) {
+        cv._key = key; cv._peaks = peakMem.get(key) || null;
+        if (cv._peaks) drawPeaks(cv, cv._peaks, 0);
+        else fetch('/api/wav-peaks?n=120&f=' + encodeURIComponent(a.path)).then(r => (r.ok ? r.json() : null)).then(j => {
+          if (j && j.peaks && cv._key === key) { peakMem.set(key, j.peaks); cv._peaks = j.peaks; drawPeaks(cv, j.peaks, 0); }
+        }).catch(() => {});
+      } else if (cv._peaks && cv.width !== Math.round((cv.clientWidth || 280) * Math.min(2, window.devicePixelRatio || 1))) drawPeaks(cv, cv._peaks, el.duration ? el.currentTime / el.duration : 0);
+    }
+    if (!el._bound) {
+      el._bound = true; exclusivePlay(el);
+      const cvs = () => e.querySelector('canvas');
+      el.addEventListener('timeupdate', () => { const c = cvs(); if (c && c._peaks && el.duration) drawPeaks(c, c._peaks, el.currentTime / el.duration); });
+      el.addEventListener('ended', () => { const c = cvs(); if (c && c._peaks) drawPeaks(c, c._peaks, 0); });
+      e.addEventListener('click', ev => {
+        const c = ev.target.closest('canvas'); if (!c) return;
+        const r = c.getBoundingClientRect(), f = Math.max(0, Math.min(1, (ev.clientX - r.left) / r.width));
+        const seek = () => { if (el.duration) el.currentTime = el.duration * f; };
+        if (el.duration) seek(); else el.addEventListener('loadedmetadata', seek, { once: true });
+        el.play().catch(() => {});
+      });
+    }
+  });
+}
 
 function renderTables() {
   const rb = $('recent'), rec = S.recent || [];
@@ -1327,10 +1455,11 @@ $('tokBody').addEventListener('click', e => {
   if (tr) openAgent(tr.getAttribute('data-agent-row'));
 });
 tabs('galTabs', 'data-g', v => { galMode = v; S && renderGallery(); });
+tabs('medTabs', 'data-m', v => { medMode = v; S && renderMedia(); });
 tabs('tlzoom', 'data-z', v => { tlZoom = v; S && renderTimeline(); });
 
 function renderAll() {
-  for (const f of [renderHeader, renderTimeline, renderSwarm, renderTokens, renderModels, renderFeed, renderChecks, renderLoc, renderGallery, renderTables]) {
+  for (const f of [renderHeader, renderTimeline, renderSwarm, renderTokens, renderModels, renderFeed, renderChecks, renderLoc, renderGallery, renderMedia, renderTables]) {
     try { f(); } catch (e) { console.error(f.name, e); }
   }
   tick();
