@@ -14,6 +14,8 @@
 │   ├── token-timeline.jsonl       # One line per model API message (drives rates + music)
 │   ├── agents.map.json            # {agentId: transcriptPath} for Claude Code transcripts (local only)
 │   ├── pricing.json               # Optional price overrides
+│   ├── tokens.json                # Legacy aggregate token file (older tokens.mjs); optional
+│   ├── media.json                 # Extra media directories for galleries / audio / video; optional
 │   ├── sound-presets.json         # Saved Sound Studio presets
 │   ├── loc-history.json           # Periodic LOC/file count samples
 │   └── recording-snapshots.jsonl  # State snapshots captured on each state hash change
@@ -21,6 +23,8 @@
 │   ├── shots/                     # Screenshots displayed in Visual QA gallery
 │   ├── previews/                  # Preview images displayed in Visual QA gallery
 │   ├── songs/                     # Live recordings (.webm/.ogg) and renders (.wav/.mp3/.ogg) + .json sidecars
+│   ├── music/, sfx/               # Audio shown in the Media panel (WAVs get waveform previews)
+│   ├── videos/                    # MP4/WebM shown in the Media panel
 │   └── recording/
 │       ├── frames/frame_00001.png # Headless Chrome timelapse frames
 │       ├── status.json            # Recorder active status & frame count
@@ -95,6 +99,33 @@ Valid `status` values: `pass`, `fail`, `running`, `skip`.
 - `contextUsed` / `contextPeak` = `in + cacheWrite + cacheRead` of the last / largest message. Context windows: 1,000,000 for Claude 5-family and opus/sonnet 4.6+, 200,000 for haiku-4-5 and older, 128,000 for gpt-oss.
 - Files whose id is not a plan agent (e.g. `sub-a1b2c3d4`) still count in the totals.
 
+## `.tracker/tokens.json` (legacy, optional)
+
+The aggregate file written by the older per-repo `tools/swarm-tracker/bin/tokens.mjs`:
+
+```json
+{"updatedAt":"2026-11-01T10:00:00.000Z","estimate":true,
+ "agents":{"engine":{"input":1000,"output":5000,"cacheRead":200000,"cacheWrite":30000,"model":"claude-sonnet-4-6","turns":12,"cost":0.5}},
+ "byTier":{},"total":{"tokens":236000,"cost":0.5}}
+```
+
+- Here `input` **excludes** cache writes; the server adds `cacheWrite` to it to match the `tokens/<id>.json` convention.
+- Each agent is priced with the current pricing table (the file's own `cost` is kept only as `legacy.reportedTotal`).
+- A `tokens/<id>.json` file for the same id wins over the entry here. Ids that are not plan agents still count in the totals.
+
+## `.tracker/media.json` (optional)
+
+```json
+{"shots":["docs/screens"],"chars":["assets/models"],"textures":["assets/textures"],
+ "videos":["assets/video"],"audio":["assets/sfx"]}
+```
+
+- Each value is a list of directories relative to the repo root. Entries that are absolute, contain `..`, or have a segment starting with `.` (`.git`, `.tracker`) are ignored.
+- `shots` / `chars` / `textures` add images to the gallery as kinds `shot` / `char` / `tex`; `textures` keeps only base-colour maps (`*_color`, `*_diff`, `*_albedo`, `*_basecolor`).
+- `videos` (`.mp4 .webm .mov .ogv .m4v`) and `audio` (`.wav .mp3 .ogg .oga .flac .m4a`) feed the Media panel. `out/music`, `out/sfx` and `out/videos` are always scanned.
+- The gallery keeps the newest 300 images per kind. `out` or `dist` listed here are scanned top-level only; other directories up to 6 levels deep. `recording/` and build directories are skipped.
+- Every listed directory becomes an extra confined root for `/files/` and `/api/wav-peaks`.
+
 ## `.tracker/token-timeline.jsonl`
 
 One line per API message, sorted by time:
@@ -141,7 +172,10 @@ Keys may be a full model id, a version key (`opus-4-6`), a family (`haiku`) or a
 | `GET /api/recording/status` | Frame count, snapshot count, recording flag, MP4 metadata |
 | `POST /api/recording/render` | Renders `out/recording/frames/frame_%05d.png` into `progress-replay.mp4` via `ffmpeg` |
 | `GET /api/recording/snapshots` | Historical state snapshots (up to last 400) for time-travel scrubbing |
-| `GET /files/<relpath>` | Byte-range (`206 Partial Content`) file server strictly confined to `out/` and `dist/` |
+| `GET /files/<relpath>` | Byte-range (`206 Partial Content`, including suffix ranges `bytes=-N`) file server confined to `out/`, `dist/` and `.tracker/media.json` directories. Each root's realpath is resolved and the file's realpath must stay inside it: symlinked roots are served, `..`, absolute paths and symlinks out of a root get `403` |
+| `GET /api/tokens` | Token summary: `{available, totals, rates, pricing, legacy, byModel, byTask, byPhase, byRole}`. `legacy` describes `.tracker/tokens.json` when present (`file`, `updatedAt`, `agents`, `used`, `reportedTotal`) |
+| `GET /api/media` | `{dirs, images, audio, videos, counts}`. Images carry `kind` (`shot`, `preview`, `char`, `tex`); audio items carry `kind` (`music`, `sfx`, `audio`), `duration` (WAV only) and `waveform` |
+| `GET /api/wav-peaks?f=<relpath>&n=<buckets>` | Waveform peaks for a WAV under a confined root: `{duration, rate, channels, bits, peaks[n]}` with peaks in 0..1; `n` is clamped to 8..512 (default 96). `403` outside the roots or for non-`.wav` names, `404` missing, `413` over 64 MB, `422` not a PCM/float WAV |
 | `GET /composer.mjs` | Isomorphic composer module used by the Sound Studio |
 | `GET /api/token-timeline?since=<iso>&limit=<n>` | Token-timeline records with `t > since` (oldest first), `limit` 1..5000 (default 1000); `400` on a bad `since` or `limit`. Returns `{records, count, total, truncated, next}` |
 | `GET /api/songs` | Lists `out/songs` audio files with sidecar metadata and render status |
