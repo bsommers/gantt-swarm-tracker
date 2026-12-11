@@ -6,7 +6,10 @@ const COLLAPSE_KEY = 'gantt_agy_tree_collapsed';
 const REFRESH_MS = 10000;
 
 const CSS = `
-#agyTreePanel .agy-hd-controls{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-left:auto}
+#agyTreePanel>.hd{align-items:center}
+#agyTreePanel>.hd h2{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#agyTreePanel>.hd .sub{color:var(--ink3);font:500 11px/1.2 var(--mono);letter-spacing:0;text-transform:none;white-space:nowrap}
+#agyTreePanel .agy-hd-controls{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-left:auto;min-width:0}
 #agyTreePanel .agy-search{background:var(--bg2);border:1px solid var(--line2);color:var(--ink);border-radius:4px;padding:4px 8px;font:500 11px/1.2 var(--mono);width:210px;max-width:100%;outline:none}
 #agyTreePanel .agy-search:focus{border-color:var(--accent);box-shadow:0 0 8px color-mix(in srgb,var(--accent) 25%,transparent)}
 #agyTreePanel .agy-search::placeholder{color:var(--ink3)}
@@ -15,15 +18,15 @@ const CSS = `
 #agyTreePanel.collapsed .agy-chev{transform:rotate(-90deg)}
 .agy-chev{display:inline-block;transition:transform .18s ease;margin-right:4px}
 
-.agy-tree-scroll{max-height:540px;overflow-y:auto;scrollbar-width:thin;display:flex;flex-direction:column;gap:8px;padding-right:2px}
-.agy-dir{background:var(--bg2);border:1px solid var(--line);border-radius:5px;overflow:hidden}
+.agy-tree-scroll{max-height:540px;overflow:auto;scrollbar-width:thin;display:flex;flex-direction:column;gap:8px;padding-right:2px}
+.agy-dir{background:var(--bg2);border:1px solid var(--line);border-radius:5px;overflow:hidden;min-width:0}
 .agy-dir.has-active{border-color:color-mix(in srgb,var(--run) 55%,var(--line))}
-.agy-dir-hd{display:flex;align-items:center;gap:8px;padding:7px 10px;background:color-mix(in srgb,var(--panel2) 85%,transparent);cursor:pointer;user-select:none;border-bottom:1px solid var(--line)}
+.agy-dir-hd{display:flex;align-items:center;gap:8px;padding:7px 10px;background:color-mix(in srgb,var(--panel2) 85%,transparent);cursor:pointer;user-select:none;border-bottom:1px solid var(--line);min-width:0}
 .agy-dir.collapsed .agy-dir-hd{border-bottom:0}
 .agy-dir.collapsed .agy-dir-body{display:none}
 .agy-dir.collapsed .agy-dir-chev{transform:rotate(-90deg)}
 .agy-dir-chev{display:inline-block;font-size:10px;color:var(--ink3);transition:transform .15s ease;width:12px;text-align:center}
-.agy-dir-name{font:700 12px/1.2 var(--mono);color:var(--accent);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.agy-dir-name{font:700 12px/1.2 var(--mono);color:var(--accent);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1;min-width:0}
 .agy-dir-meta{margin-left:auto;display:flex;align-items:center;gap:6px;flex-wrap:wrap;font:600 10px/1 var(--mono);color:var(--ink3)}
 .agy-pill{display:inline-flex;align-items:center;gap:4px;padding:2px 6px;border-radius:3px;border:1px solid var(--line);background:var(--panel);color:var(--ink2);font:600 10px/1.1 var(--mono)}
 .agy-pill.active{border-color:color-mix(in srgb,var(--run) 60%,transparent);color:var(--run);background:rgba(255,159,28,.12)}
@@ -32,10 +35,9 @@ const CSS = `
 
 .agy-dir-body{padding:4px 8px 6px}
 .agy-node{position:relative}
-.agy-children{position:relative;margin-left:16px;padding-left:12px;border-left:1px dashed var(--line2)}
-.agy-children>.agy-node::before{content:"";position:absolute;left:-12px;top:14px;width:10px;border-top:1px dashed var(--line2)}
+.agy-children{position:relative;margin-left:14px;padding-left:10px;border-left:1px solid var(--line2)}
 
-.agy-row{display:flex;align-items:center;gap:7px;padding:5px 7px;margin:2px 0;border-radius:4px;border:1px solid transparent;cursor:pointer;transition:background .15s,border-color .15s;min-width:0}
+.agy-row{display:flex;align-items:center;gap:7px;padding:5px 7px;margin:2px 0;border-radius:4px;border:1px solid transparent;cursor:pointer;transition:background .15s,border-color .15s;min-width:0;overflow:hidden}
 .agy-row:hover{background:color-mix(in srgb,var(--accent) 7%,var(--panel));border-color:var(--line)}
 .agy-row.expanded{background:color-mix(in srgb,var(--accent) 9%,var(--panel));border-color:var(--line2)}
 .agy-exp{width:14px;height:14px;display:inline-flex;align-items:center;justify-content:center;font:700 10px/1 var(--mono);color:var(--ink3);background:transparent;border:1px solid var(--line);border-radius:3px;cursor:pointer;flex:none;padding:0}
@@ -46,7 +48,7 @@ const CSS = `
 @keyframes agyPulse{0%,100%{box-shadow:0 0 0 0 rgba(255,159,28,.65)}50%{box-shadow:0 0 0 4px rgba(255,159,28,0)}}
 .agy-title{font:600 11.5px/1.3 var(--mono);color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:1}
 .agy-title.muted{color:var(--ink2);font-weight:500}
-.agy-badges{display:flex;align-items:center;gap:5px;flex:none;flex-wrap:wrap}
+.agy-badges{display:flex;align-items:center;gap:5px;flex:none;flex-wrap:nowrap;max-width:46%;overflow:hidden}
 .agy-time{font:500 10px/1 var(--mono);color:var(--ink3);white-space:nowrap;min-width:54px;text-align:right}
 
 .agy-detail{margin:2px 0 6px 21px;padding:8px 10px;background:var(--panel);border:1px solid var(--line);border-left:2px solid var(--accent);border-radius:0 4px 4px 0;font:400 11px/1.45 var(--mono);color:var(--ink2)}
@@ -113,7 +115,8 @@ function buildPanelHtml() {
       <button class="btn" id="agyTreeToggle" aria-expanded="true" aria-controls="agyTreeBody">
         <span class="agy-chev">▾</span><span id="agyTreeToggleTxt">COLLAPSE</span>
       </button>
-      <h2>Live Machine Sessions Tree<span class="sub" id="agyTreeSub">loading…</span></h2>
+      <h2>Live Machine Sessions Tree</h2>
+      <span class="sub" id="agyTreeSub">loading…</span>
       <div class="gantt-telemetry" id="agyTreeTelemetry">
         DIRS <b id="agyDirCnt">0</b> · ROOTS <b id="agyRootCnt">0</b> · ACTIVE <b id="agyActiveCnt">0</b> · SUBS <b id="agySubCnt">0</b>
       </div>
@@ -148,6 +151,15 @@ function createState() {
     isSearchFocused: false,
     loading: false,
   };
+}
+
+function shortDirLabel(label, workspace) {
+  const raw = String(label || workspace || '(no workspace)');
+  const parts = raw.split('/').filter(Boolean);
+  if (!parts.length) return '(no workspace)';
+  if (raw.includes('worktrees') || raw.includes('antigravity-cli')) return parts[parts.length - 1];
+  if (raw.length > 48) return parts.slice(-2).join('/');
+  return raw;
 }
 
 function buildForest(sessions) {
@@ -189,7 +201,7 @@ function buildForest(sessions) {
 
   const dirMap = new Map();
   for (const r of roots) {
-    const key = r.dirLabel || '(no workspace)';
+    const key = shortDirLabel(r.dirLabel, r.workspace);
     if (!dirMap.has(key)) {
       dirMap.set(key, {
         dirLabel: key,
