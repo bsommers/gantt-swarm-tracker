@@ -1,5 +1,7 @@
 # gantt-swarm-tracker
 
+> **Part of the Game Factory ecosystem** — see the [Game Factory Handbook](https://github.com/bsommers/game-factory-handbook) ([this repo's page](https://github.com/bsommers/game-factory-handbook/blob/HEAD/handbook/02-repos/gantt-swarm-tracker.md)) for how this repo fits with the others.
+
 Zero-dependency local web host tracker with a collapsible parallel Gantt chart, multi-model agent swarm cards, Tron 1977 themes, and live MP4 progress video replay.
 
 ## Features
