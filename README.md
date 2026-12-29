@@ -96,6 +96,15 @@ gantt-track [--root <dir>] --phase <phaseId> <pending|active|done>
 gantt-track [--root <dir>] --tokens <agentId> <input> <cacheRead> <output> [contextUsed] [model] [--cache-write <n>]
 ```
 
+### `gantt-balance` (`bin/balance.mjs`)
+
+```bash
+node bin/balance.mjs check --prefs balance.prefs.example.json
+node bin/balance.mjs recommend --hosts hosts.json --prefs balance.prefs.example.json --assign 8 --write balance.json
+```
+
+Recommends the next job slots from measured CPU, memory, and thread counts. Missing samples stay unknown and the host is held. See `docs/LOAD_BALANCE.md`. The live dashboard is unchanged; any balance panel belongs below the collapsible Live Gantt.
+
 ### `gantt-record` (`bin/recorder.mjs`)
 
 Requires `google-chrome` and `ffmpeg` on `PATH`:

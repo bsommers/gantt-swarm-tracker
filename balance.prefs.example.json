@@ -1,0 +1,11 @@
+{
+  "schema": "fleet-balance-prefs/v1",
+  "cpuHoldPct": 85,
+  "memHoldPct": 90,
+  "memSoftPct": 70,
+  "workstationMemGuardPct": 75,
+  "jobPenaltyPerOversubscribe": 0.1,
+  "jobPenaltyCap": 0.35,
+  "steadyFeed": true,
+  "preferLargerHosts": true
+}
